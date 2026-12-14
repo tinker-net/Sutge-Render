@@ -108,21 +108,33 @@ struct Stream {
 
 struct DffCancelled {};
 
+bool streaming_length_marker(std::uint64_t size) {
+    return size == 0x7fffbffc || size == 0x7fffc000 ||
+           size == 0x7fffffff || size == 0xffffffff;
+}
+
 class DffInput {
 public:
     DffInput(Stream& stream, std::stop_token stop) : stream_(stream), stop_(stop) {}
 
-    void read(std::span<unsigned char> bytes) {
-        while (!bytes.empty()) {
-            const auto part = stream_.read(bytes.size(), stop_);
+    std::size_t read_up_to(std::span<unsigned char> bytes) {
+        std::size_t received = 0;
+        while (received < bytes.size()) {
+            const auto part = stream_.read(bytes.size() - received, stop_);
             if (part.bytes.empty()) {
                 if (stop_.stop_requested()) throw DffCancelled{};
-                auto error = stream_.http->error();
-                throw std::runtime_error(error.empty() ? "Truncated DSDIFF stream" : error);
+                if (part.status == HttpStream::Status::eof) break;
+                const auto error = stream_.http->error();
+                throw std::runtime_error(error.empty() ? "Reading DSDIFF stream failed" : error);
             }
-            std::ranges::copy(part.bytes, bytes.begin());
-            bytes = bytes.subspan(part.bytes.size());
+            std::ranges::copy(part.bytes, bytes.begin() + received);
+            received += part.bytes.size();
         }
+        return received;
+    }
+
+    void read(std::span<unsigned char> bytes) {
+        if (read_up_to(bytes) != bytes.size()) throw std::runtime_error("Truncated DSDIFF stream");
     }
 
     void skip(std::uint64_t size) {
@@ -145,13 +157,19 @@ struct DffChunk {
 
     bool is(const char* tag) const { return std::memcmp(header.data(), tag, 4) == 0; }
     std::uint64_t padded_size() const { return size + (size & 1); }
+    bool unknown_audio_size() const {
+        return is("DSD ") &&
+               (!size || streaming_length_marker(size) || size == INT64_MAX || size == UINT64_MAX);
+    }
 };
 
 DffChunk dff_chunk(DffInput& input) {
     DffChunk chunk;
     input.read(chunk.header);
     chunk.size = AV_RB64(chunk.header.data() + 4);
-    if (chunk.size > INT64_MAX) throw std::runtime_error("Invalid DSDIFF chunk length");
+    if (chunk.size > INT64_MAX && !chunk.unknown_audio_size()) {
+        throw std::runtime_error("Invalid DSDIFF chunk length");
+    }
     return chunk;
 }
 
@@ -216,22 +234,33 @@ void decode_dff(DffInput& input, std::int64_t start, const Submit& submit) {
         if (!format.rate || !format.channels || !uncompressed) {
             throw std::runtime_error("DSDIFF stream has incomplete sound properties");
         }
-        if (!chunk.size || chunk.size % format.channels) throw std::runtime_error("Invalid DSDIFF audio length");
-        const auto frames = static_cast<std::int64_t>(chunk.size / format.channels);
+        const bool unknown = chunk.unknown_audio_size();
+        const auto frames = unknown ? -1 : static_cast<std::int64_t>(chunk.size / format.channels);
         auto skip = av_rescale_rnd(start, format.rate, 1000000, AV_ROUND_DOWN);
-        if (skip < 0 || skip >= frames) throw std::runtime_error("Seek target is outside the track");
+        if (skip < 0 || skip > INT64_MAX / format.channels || (!unknown && skip >= frames)) {
+            throw std::runtime_error(start ? "Seek target is outside the track" : "DSDIFF stream contains no complete samples");
+        }
         skip -= skip % 4;
         input.skip(static_cast<std::uint64_t>(skip) * format.channels);
-        const auto duration_us = av_rescale(frames, 1000000, format.rate);
+        const auto duration_us = unknown ? -1 : av_rescale(frames, 1000000, format.rate);
         const auto start_us = av_rescale(skip, 1000000, format.rate);
-        for (auto left = frames - skip; left > 0;) {
-            const auto count = std::min<std::int64_t>(left, 4096);
+        bool emitted = false;
+        for (auto left = unknown ? 0 : frames - skip; unknown || left > 0;) {
+            const auto count = unknown ? 4096 : std::min<std::int64_t>(left, 4096);
             Block block{format, duration_us, std::vector<unsigned char>(count * format.channels), start_us};
-            input.read(block.samples);
-            submit(std::move(block));
-            left -= count;
+            const auto received = input.read_up_to(block.samples);
+            const bool eof = received < block.samples.size();
+            if (eof && !unknown) throw std::runtime_error("Truncated DSDIFF stream");
+            block.samples.resize(received - received % format.channels);
+            if (!block.samples.empty()) {
+                submit(std::move(block));
+                emitted = true;
+            }
+            if (eof) break;
+            if (!unknown) left -= count;
         }
-        // The DSD chunk defines the end of the audio even if HTTP remains open.
+        if (!emitted) throw std::runtime_error(start ? "Seek target is outside the track" : "DSDIFF stream contains no complete samples");
+        // A declared DSD length ends playback even if HTTP remains open.
         return;
     }
 }
@@ -242,11 +271,6 @@ struct WavLength {
     std::optional<std::int64_t> frames;
     unsigned trailing_bytes = 0;
 };
-
-bool wav_streaming_size(std::uint64_t size) {
-    return size == 0x7fffbffc || size == 0x7fffc000 ||
-           size == 0x7fffffff || size == 0xffffffff;
-}
 
 class Input {
 public:
@@ -307,7 +331,8 @@ public:
             const auto size = wav_le(chunks.subspan(4, 4));
             if (std::memcmp(chunks.data(), "data", 4) == 0) {
                 const auto end = std::uint64_t(prefix_.size() - chunks.size()) + 8 + size;
-                if (!size || wav_streaming_size(size) || wav_streaming_size(end) || wav_streaming_size(end - 8)) {
+                if (!size || streaming_length_marker(size) || streaming_length_marker(end) ||
+                    streaming_length_marker(end - 8)) {
                     return WavLength{};
                 }
                 return WavLength{size / alignment, size % alignment};

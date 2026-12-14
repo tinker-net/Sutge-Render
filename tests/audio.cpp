@@ -158,10 +158,18 @@ void verify_dsd() {
     std::string declared_size;
     word(declared_size, fixture.size() - 16, 8, true);
     short_form.replace(4, 8, declared_size);
+    auto unknown_size = fixture;
+    unknown_size.replace(unknown_size.size() - samples.size() - 8, 8, std::string(8, '\0'));
+    auto marked_size = fixture;
+    marked_size.replace(marked_size.size() - samples.size() - 8, 8, std::string(8, '\xff'));
+    const auto odd_size = dff(samples + '\x17');
     const auto truncated = fixture.substr(0, fixture.size() - 2);
     HttpServer server([&](int client, const std::string& request) {
         if (request.starts_with("GET /seek ")) HttpServer::ok(client, seekable);
         else if (request.starts_with("GET /short-form ")) HttpServer::ok(client, short_form);
+        else if (request.starts_with("GET /unknown-size ")) HttpServer::ok(client, unknown_size);
+        else if (request.starts_with("GET /marked-size ")) HttpServer::ok(client, marked_size);
+        else if (request.starts_with("GET /odd-size ")) HttpServer::ok(client, odd_size);
         else HttpServer::ok(client, request.starts_with("GET /truncated ") ? truncated : fixture);
     });
 
@@ -171,11 +179,14 @@ void verify_dsd() {
         decoded.insert(decoded.end(), block.samples.begin(), block.samples.end());
     });
     check(decoded == data);
-    Bytes recovered;
-    decode(server.base() + "/short-form", true, {}, [&](Block block) {
-        recovered.insert(recovered.end(), block.samples.begin(), block.samples.end());
-    });
-    check(recovered == data);
+    for (const auto* path : {"/short-form", "/unknown-size", "/marked-size", "/odd-size"}) {
+        Bytes recovered;
+        decode(server.base() + path, true, {}, [&](Block block) {
+            check(block.format == format);
+            recovered.insert(recovered.end(), block.samples.begin(), block.samples.end());
+        });
+        check(recovered == data);
+    }
     Bytes seek_result;
     decode(AudioSource{server.base() + "/seek", false, 13}, true, {}, [&](Block block) {
         check(block.duration_us == 23 && block.start_us == 11);
@@ -353,7 +364,7 @@ void verify_alsa_sequence() {
     }
     const auto a = wave(24, 48000, first);
     const auto b = wave(24, 48000, second);
-    const auto native_dsd = dff("\x01\x81\x02\x82\x03\x83\x04\x84");
+    const auto native_dsd = dff("\x01\x81\x02\x82\x03\x83\x04\x84\x05\x85");
     std::atomic<bool> current_requested{false};
     std::atomic<bool> premature_request{false};
     HttpServer server([&](int client, const std::string& request) {
@@ -399,7 +410,7 @@ void verify_alsa_sequence() {
     const auto dsd_result = native.play(server.base() + "/native", {}, {}, error);
     if (!error.empty()) std::cerr << error << '\n';
     check(dsd_result == AudioResult::eof);
-    check(read_capture() == "\x01\x02\x03\x04\x81\x82\x83\x84");
+    check(read_capture() == "\x01\x02\x03\x04\x81\x82\x83\x84\x05\x69\x69\x69\x85\x69\x69\x69");
     std::filesystem::remove_all(temp);
 }
 

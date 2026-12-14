@@ -1,6 +1,6 @@
 # Sutge-Render
 
-[0.1.0-preview.4](https://github.com/tinker-net/Sutge-Render/releases/tag/v0.1.0-preview.4) is the current preview.
+[0.1.0-preview.5](https://github.com/tinker-net/Sutge-Render/releases/tag/v0.1.0-preview.5) is the current preview.
 
 Native C++20 audio renderer engine for Linux and Raspberry Pi. This stage builds
 `sutge-play`, the command-line entry point for exercising the complete HTTP-to-ALSA

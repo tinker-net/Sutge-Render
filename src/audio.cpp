@@ -300,7 +300,19 @@ struct AudioSession::Impl {
                 carried = tail.size();
                 if (stop.stop_requested()) throw Cancelled{};
             }
-            if (carried) throw std::runtime_error("Track ends with an incomplete DSD output word");
+            if (carried) {
+                if (format.encoding != audio::Encoding::dsd || carried % format.channels) {
+                    throw std::runtime_error("Track ends with an incomplete source frame");
+                }
+                // Finish the final hardware word with DSD silence, without
+                // altering any received sample or consuming the next track.
+                const auto size = output.group() * format.channels;
+                if (snd_pcm_format_set_silence(SND_PCM_FORMAT_DSD_U8, partial.data() + carried,
+                                               size - carried) < 0) {
+                    throw std::runtime_error("Could not complete the final DSD output word");
+                }
+                output.write(std::span(partial).first(size), stop, on_write);
+            }
             ReadyTrack successor;
             try {
                 successor = take_next(stop);
