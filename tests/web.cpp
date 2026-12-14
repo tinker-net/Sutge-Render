@@ -43,7 +43,8 @@ public:
         check(line.starts_with("Panel Sutge-Render en http://"));
         const auto colon = line.find(':', line.find("//") + 2);
         check(colon != line.npos);
-        url_ = "http://" + arguments[5] + line.substr(colon, line.find('\n') - colon);
+        const auto host = arguments[5] == "0.0.0.0" ? "127.0.0.2" : arguments[5];
+        url_ = "http://" + host + line.substr(colon, line.find('\n') - colon);
     }
 
     ~Panel() {
@@ -67,7 +68,7 @@ struct Reply {
 };
 
 Reply request(const Panel& panel, std::string_view path, const char* data = nullptr,
-              const char* credentials = nullptr, const char* host = nullptr) {
+              const char* host = nullptr) {
     Reply reply;
     std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), curl_easy_cleanup);
     check(curl != nullptr);
@@ -82,7 +83,6 @@ Reply request(const Panel& panel, std::string_view path, const char* data = null
         return size * n;
     });
     curl_easy_setopt(handle, CURLOPT_WRITEDATA, &reply.body);
-    if (credentials) curl_easy_setopt(handle, CURLOPT_USERPWD, credentials);
     if (data) curl_easy_setopt(handle, CURLOPT_POSTFIELDS, data);
     std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> headers(nullptr, curl_slist_free_all);
     if (host) {
@@ -129,7 +129,7 @@ ctl.hw {
         const Panel panel(argv[1], config);
         const auto first = request(panel, "/");
         check(first.status == 200 && first.body.find("Ajustes del motor") != first.body.npos);
-        check(request(panel, "/", nullptr, nullptr, "Host: foreign.example").status == 403);
+        check(request(panel, "/", nullptr, "Host: foreign.example").status == 403);
         check(request(panel, "/settings", ("csrf=wrong" + form).c_str()).status == 403);
         check(!std::filesystem::exists(config));
         const auto token = csrf(first.body);
@@ -157,12 +157,15 @@ ctl.hw {
         check(updated.body.find("Activar sonido") != updated.body.npos);
     }
     {
-        check(setenv("SUTGE_WEB_PASSWORD", "test-password", 1) == 0);
-        const Panel panel(argv[1], config, "127.0.0.2");
-        check(request(panel, "/").status == 401);
-        const auto saved = request(panel, "/", nullptr, "sutge:test-password");
+        const Panel panel(argv[1], config, "0.0.0.0");
+        const auto saved = request(panel, "/");
         check(saved.status == 200 && saved.body.find("value=\"240\"") != saved.body.npos);
-        check(request(panel, "/settings", (csrf(saved.body) + form).c_str(), "sutge:wrong").status == 401);
+        check(request(panel, "/", nullptr, "Host: foreign.example").status == 403);
+        check(request(panel, "/", nullptr, "Host: 127.0.0.1").status == 403);
+        check(request(panel, "/settings", form.c_str() + 1).status == 403);
+        const auto update = csrf(saved.body) + form;
+        check(request(panel, "/settings", update.c_str(), "Host: foreign.example").status == 403);
+        check(request(panel, "/settings", update.c_str()).status == 303);
     }
     curl_global_cleanup();
     std::filesystem::remove_all(directory);

@@ -1,6 +1,6 @@
 # Sutge-Render
 
-[0.1.0-preview.5](https://github.com/tinker-net/Sutge-Render/releases/tag/v0.1.0-preview.5) is the current preview.
+[0.1.0-preview.6](https://github.com/tinker-net/Sutge-Render/releases/tag/v0.1.0-preview.6) is the current preview.
 
 Native C++20 audio renderer engine for Linux and Raspberry Pi. This stage builds
 `sutge-play`, the command-line entry point for exercising the complete HTTP-to-ALSA
@@ -32,14 +32,27 @@ packed data. The engine applies neither resampling nor digital volume.
 
 ## Start the renderer
 
+Open `http://<Pi-IP>` from your local network. Renderer mode serves the HTTP
+panel on port 80 without a sign-in. Anyone who can reach the panel can change
+its settings. Use `--bind 127.0.0.1` for local access or SSH forwarding.
+
+For an existing `sutge-render.service`, install the systemd drop-in from the
+repository to let the service bind port 80 with its existing user:
+
 ```bash
-./build/sutge-play renderer
+sudo install -Dm644 packaging/systemd/http-port.conf /etc/systemd/system/sutge-render.service.d/http-port.conf
+sudo systemctl daemon-reload
+sudo systemctl restart sutge-render.service
 ```
 
-Open `http://<Pi-IP>:8080` from your local network. Use the `sutge` username and the password shown
-in the terminal. The optional `SUTGE_WEB_PASSWORD` environment variable sets
-the password for that listener. LAN access uses HTTP and is intended for a
-trusted local network. Set `--bind 127.0.0.1` for a local panel or SSH forwarding.
+If the service starts with an explicit `--port 8080`, remove that argument
+from its `ExecStart` to use the new default. For a manual run on a high port,
+use `./build/sutge-play renderer --port 8080` and open `http://<Pi-IP>:8080`.
+To run manually on port 80, grant the built executable
+`sudo setcap cap_net_bind_service=+ep ./build/sutge-play` before starting it
+with `./build/sutge-play renderer`. Grant the capability again after replacing
+the executable.
+
 UPnP selects a network interface automatically. Use `--interface eth0` or
 `--interface wlan0` to choose one on a multi-interface host.
 
@@ -51,7 +64,8 @@ period, and underruns. Hardware volume and mute apply immediately where
 supported. Output and HTTP changes apply after Stop and the next Play.
 Restart the service after renaming it.
 
-The local settings panel remains available with `sutge-play web`, and the saved
+The local settings panel remains available at `http://127.0.0.1:8080` with
+`sutge-play web`, and the saved
 configuration can also be used from the terminal:
 
 ```bash

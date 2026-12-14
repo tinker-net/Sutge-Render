@@ -11,7 +11,6 @@
 #include <array>
 #include <cerrno>
 #include <csignal>
-#include <cstdlib>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -26,8 +25,6 @@ using Fields = std::map<std::string, std::string, std::less<>>;
 struct Server {
     std::filesystem::path config;
     std::string csrf;
-    std::string authorization;
-    bool local = true;
     Renderer* renderer = nullptr;
 };
 
@@ -52,21 +49,6 @@ std::string random_hex() {
         result.push_back(digits[byte & 15]);
     }
     return result;
-}
-
-std::string basic_credentials(std::string_view credentials) {
-    constexpr std::string_view alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string output("Basic ");
-    for (std::size_t i = 0; i < credentials.size(); i += 3) {
-        const auto a = static_cast<unsigned char>(credentials[i]);
-        const auto b = i + 1 < credentials.size() ? static_cast<unsigned char>(credentials[i + 1]) : 0;
-        const auto c = i + 2 < credentials.size() ? static_cast<unsigned char>(credentials[i + 2]) : 0;
-        output += alphabet[a >> 2];
-        output += alphabet[((a & 3) << 4) | (b >> 4)];
-        output += i + 1 < credentials.size() ? alphabet[((b & 15) << 2) | (c >> 6)] : '=';
-        output += i + 2 < credentials.size() ? alphabet[c & 63] : '=';
-    }
-    return output;
 }
 
 bool equal_secret(std::string_view given, std::string_view expected) {
@@ -126,6 +108,23 @@ std::string_view header(MHD_Connection* connection, const char* name) {
     return value ? value : "";
 }
 
+bool valid_host(MHD_Connection* connection) {
+    // Keep an unauthenticated panel on the address the browser connected to.
+    // An unrelated domain must not obtain a form token through DNS rebinding.
+    const auto* info = MHD_get_connection_info(connection, MHD_CONNECTION_INFO_CONNECTION_FD);
+    if (!info) return false;
+    sockaddr_in local{};
+    socklen_t size = sizeof(local);
+    if (getsockname(info->connect_fd, reinterpret_cast<sockaddr*>(&local), &size) != 0 ||
+        local.sin_family != AF_INET) return false;
+    const auto host = header(connection, "Host");
+    const auto hostname = host.substr(0, host.find(':'));
+    if (hostname == "localhost") return (ntohl(local.sin_addr.s_addr) >> 24) == 127;
+    in_addr requested{};
+    return inet_pton(AF_INET, std::string(hostname).c_str(), &requested) == 1 &&
+           requested.s_addr == local.sin_addr.s_addr;
+}
+
 MHD_Result response(MHD_Connection* connection, unsigned status, std::string_view body,
                     bool html = false, const char* location = nullptr, bool script = false) {
     std::unique_ptr<MHD_Response, decltype(&MHD_destroy_response)> result(
@@ -140,9 +139,6 @@ MHD_Result response(MHD_Connection* connection, unsigned status, std::string_vie
                             "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; "
                             "frame-ancestors 'none'; form-action 'self'; base-uri 'none'");
     if (location) MHD_add_response_header(result.get(), "Location", location);
-    if (status == MHD_HTTP_UNAUTHORIZED) {
-        MHD_add_response_header(result.get(), "WWW-Authenticate", "Basic realm=\"Sutge-Render\", charset=\"UTF-8\"");
-    }
     return MHD_queue_response(connection, status, result.get());
 }
 
@@ -221,14 +217,8 @@ MHD_Result request(void* context, MHD_Connection* connection, const char* url,
             *size = 0;
             return MHD_YES;
         }
-        if (server.local) {
-            const auto host = header(connection, "Host");
-            const auto hostname = host.substr(0, host.find(':'));
-            if (hostname != "127.0.0.1" && hostname != "localhost") {
-                return response(connection, MHD_HTTP_FORBIDDEN, "Host inválido");
-            }
-        } else if (!equal_secret(header(connection, "Authorization"), server.authorization)) {
-            return response(connection, MHD_HTTP_UNAUTHORIZED, "Identifícate para acceder a Sutge-Render");
+        if (!valid_host(connection)) {
+            return response(connection, MHD_HTTP_FORBIDDEN, "Abre el panel con la dirección IP del dispositivo");
         }
         const std::string_view route(url), method(verb);
         const auto status = server.renderer ? std::optional(server.renderer->status()) : std::nullopt;
@@ -288,7 +278,7 @@ void completed(void*, MHD_Connection*, void** state, MHD_RequestTerminationCode)
 int command(std::span<char*> arguments, const std::filesystem::path& config, bool renderer) {
     std::string_view bind = renderer ? "0.0.0.0" : "127.0.0.1";
     std::string interface;
-    unsigned port = 8080;
+    unsigned port = renderer ? 80 : 8080;
     while (!arguments.empty()) {
         const std::string_view option = arguments.front();
         if (arguments.size() < 2) throw std::invalid_argument("Use web [--bind IPv4] [--port PORT]");
@@ -304,14 +294,7 @@ int command(std::span<char*> arguments, const std::filesystem::path& config, boo
         throw std::invalid_argument("Indica una IPv4 y un puerto válidos");
     }
     address.sin_port = htons(port);
-    Server server{config, random_hex(), {}, address.sin_addr.s_addr == htonl(INADDR_LOOPBACK)};
-    std::string generated_password;
-    if (!server.local) {
-        const auto* custom = std::getenv("SUTGE_WEB_PASSWORD");
-        if (!custom || !*custom) generated_password = random_hex();
-        server.authorization = basic_credentials("sutge:" +
-            (generated_password.empty() ? std::string(custom) : generated_password));
-    }
+    Server server{config, random_hex()};
 
     sigset_t signals;
     sigemptyset(&signals);
@@ -337,10 +320,21 @@ int command(std::span<char*> arguments, const std::filesystem::path& config, boo
                          MHD_OPTION_NOTIFY_COMPLETED, completed, static_cast<void*>(nullptr),
                          MHD_OPTION_END),
         MHD_stop_daemon);
-    if (!daemon) throw std::runtime_error("No se pudo abrir la dirección del panel");
+    if (!daemon) {
+        std::string error = "No se pudo abrir el panel en " + std::string(bind) + ':' + std::to_string(port);
+        if (port == 80) error += ". Comprueba que el puerto esté libre y que el servicio tenga CAP_NET_BIND_SERVICE";
+        throw std::runtime_error(error);
+    }
     const auto* info = MHD_get_daemon_info(daemon.get(), MHD_DAEMON_INFO_BIND_PORT);
-    std::cerr << "Panel Sutge-Render en http://" << bind << ':' << (info ? info->port : port) << '\n';
-    if (!generated_password.empty()) std::cerr << "Usuario: sutge   Contraseña: " << generated_password << '\n';
+    const auto actual_port = info ? info->port : port;
+    std::string host(bind);
+    if (bind == "0.0.0.0" && upnp_device) {
+        const auto endpoint = upnp_device->address();
+        host = endpoint.substr(0, endpoint.find(':'));
+    }
+    std::cerr << "Panel Sutge-Render en http://" << host;
+    if (actual_port != 80) std::cerr << ':' << actual_port;
+    std::cerr << '\n';
     int signal = 0;
     if (sigwait(&signals, &signal) != 0) throw std::runtime_error("Could not wait for shutdown");
     return 0;

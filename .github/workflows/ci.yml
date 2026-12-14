@@ -13,6 +13,18 @@ jobs:
       - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
       - run: cmake --build build --parallel 4
       - run: SUTGE_REQUIRE_UPNP_WIRE=1 ctest --test-dir build --output-on-failure
+      - name: Verify the renderer panel on port 80
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/v')
+        run: |
+          sudo setcap cap_net_bind_service=ep build/sutge-play
+          settings=$(mktemp)
+          printf 'device=hw:CARD=TEST,DEV=0\n' > "$settings"
+          build/sutge-play --config "$settings" renderer > panel.log 2>&1 &
+          renderer_pid=$!
+          trap 'kill "$renderer_pid" 2>/dev/null || true' EXIT
+          curl --noproxy '*' --fail --silent --show-error --retry 5 --retry-connrefused \
+            --retry-delay 1 --max-time 3 http://127.0.0.1/ -o panel.html || { cat panel.log; exit 1; }
+          grep -F 'Ajustes del motor' panel.html
       - name: Check preview version
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/v')
         run: |
