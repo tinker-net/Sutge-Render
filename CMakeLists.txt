@@ -28,6 +28,8 @@ FetchContent_Declare(pupnp
     URL https://codeload.github.com/pupnp/pupnp/tar.gz/refs/tags/release-22.4.0
     URL_HASH SHA256=0ee6fd99baac3fd8d96738af9bcfb916b0a1c2c0516f315905f14a4daa436cf7
     SOURCE_SUBDIR _populate_only
+    PATCH_COMMAND "${CMAKE_COMMAND}" "-DPUPNP_SOURCE_DIR=<SOURCE_DIR>"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/PatchPupnp.cmake"
 )
 FetchContent_MakeAvailable(pupnp)
 add_subdirectory("${pupnp_SOURCE_DIR}" "${pupnp_BINARY_DIR}" EXCLUDE_FROM_ALL)

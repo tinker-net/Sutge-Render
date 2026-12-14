@@ -1,0 +1,16 @@
+# pupnp 22.4.0 leaves the token for a missing URI fragment null.
+# Preserve that token when the notification code copies the callback URI.
+set(uri_source "${PUPNP_SOURCE_DIR}/upnp/src/genlib/net/uri/uri.c")
+file(READ "${uri_source}" contents)
+set(original "out->buff = out_base + (in->buff - in_base);")
+set(fixed "out->buff = in->buff ? out_base + (in->buff - in_base) : NULL;")
+string(FIND "${contents}" "${original}" location)
+if(location GREATER_EQUAL 0)
+    string(REPLACE "${original}" "${fixed}" patched "${contents}")
+    file(WRITE "${uri_source}" "${patched}")
+else()
+    string(FIND "${contents}" "${fixed}" location)
+    if(location LESS 0)
+        message(FATAL_ERROR "The pinned pupnp source has changed at copy_token")
+    endif()
+endif()
