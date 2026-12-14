@@ -22,12 +22,23 @@ struct AudioOptions {
 
 void validate_audio_options(const AudioOptions& options);
 
+struct AudioOutputStatus {
+    std::string device;
+    std::string format;
+    unsigned rate = 0;
+    unsigned channels = 0;
+    std::uint64_t buffer_frames = 0;
+    std::uint64_t period_frames = 0;
+    bool can_pause = false;
+};
+
 struct AudioProgress {
     std::string uri;
     std::uint64_t track = 0;
     std::int64_t elapsed_us = 0;
     std::int64_t duration_us = -1;
     unsigned xruns = 0;
+    AudioOutputStatus output;
 };
 
 // One audio output and one active playback thread. The caller runs play() on
@@ -41,6 +52,7 @@ public:
     AudioSession& operator=(const AudioSession&) = delete;
 
     void set_next(std::string uri);
+    void set_paused(bool paused);
     AudioResult play(std::string uri, std::stop_token stop,
                      const std::function<void(const AudioProgress&)>& progress,
                      std::string& error);

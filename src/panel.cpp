@@ -23,8 +23,8 @@ std::string escape(std::string_view value) {
     return out;
 }
 
-void devices(std::ostringstream& html) {
-    html << R"(<datalist id="devices">)";
+std::vector<std::pair<std::string, std::string>> devices() {
+    std::vector<std::pair<std::string, std::string>> result;
     int card = -1;
     while (snd_card_next(&card) >= 0 && card >= 0) {
         snd_ctl_t* handle = nullptr;
@@ -42,16 +42,37 @@ void devices(std::ostringstream& html) {
             snd_pcm_info_set_subdevice(pcm, 0);
             snd_pcm_info_set_stream(pcm, SND_PCM_STREAM_PLAYBACK);
             if (snd_ctl_pcm_info(handle, pcm) < 0) continue;
-            html << "<option value=\"hw:CARD=" << escape(snd_ctl_card_info_get_id(info)) << ",DEV=" << device
-                 << "\">" << escape(snd_pcm_info_get_name(pcm)) << "</option>";
+            result.emplace_back("hw:CARD=" + std::string(snd_ctl_card_info_get_id(info)) +
+                                ",DEV=" + std::to_string(device),
+                                std::string(snd_ctl_card_info_get_name(info)) + " · " + snd_pcm_info_get_name(pcm));
         }
     }
-    html << "</datalist>";
+    return result;
 }
 
 void option(std::ostringstream& html, std::string_view value, std::string_view name, bool selected) {
     html << "<option value=\"" << escape(value) << "\"" << (selected ? " selected" : "") << '>'
          << escape(name) << "</option>";
+}
+
+void device_picker(std::ostringstream& html, const std::string& selected) {
+    const auto choices = devices();
+    if (choices.empty()) {
+        html << R"(<label>Dispositivo ALSA<input name="device" required maxlength="128"
+placeholder="hw:CARD=Lite,DEV=0" value=")" << escape(selected) << "\"></label>";
+        return;
+    }
+    html << R"(<label>Dispositivo ALSA<select name="device">)";
+    option(html, "", "Seleccionar u otro dispositivo", selected.empty());
+    bool found = false;
+    for (const auto& [id, label] : choices) {
+        option(html, id, label, id == selected);
+        found |= id == selected;
+    }
+    if (!found && !selected.empty()) option(html, selected, selected + " · no detectado", true);
+    html << R"(</select></label><details><summary>Otro dispositivo ALSA</summary>
+<label>Selector manual<input name="custom_device" maxlength="128" placeholder="hw:CARD=Lite,DEV=0"></label>
+<p>Selecciona «Seleccionar u otro dispositivo» para usar este valor.</p></details>)";
 }
 
 void numeric(std::ostringstream& html, std::string_view name, std::string_view label,
@@ -153,7 +174,10 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
 .message{background:#26372b;color:#e5f4e8;padding:11px 13px;border-radius:8px;overflow-wrap:anywhere;margin-top:12px}
 .error{background:#4b2824;color:#fff0eb}.muted{margin-top:-7px}
 section form+form{margin-top:16px}
+.runtime{margin-top:18px}.runtime dl{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-bottom:0}
+.runtime dt{color:var(--sub);font-size:.875rem}.runtime dd{margin:0;overflow-wrap:anywhere}
 @media(max-width:720px){main{padding:24px 15px 44px}.layout{grid-template-columns:1fr;gap:14px}section{padding:18px}}
+@media(max-width:520px){.runtime dl{grid-template-columns:repeat(2,minmax(0,1fr))}}
 </style></head><body><main>
 <div class="brand"><span class="mark" aria-hidden="true">S</span>Sutge-Render</div>
 <h1>Ajustes del motor</h1><p>Salida ALSA, volumen y búfer de reproducción.</p>
@@ -165,8 +189,34 @@ std::string mixer_value(const std::optional<MixerElementId>& mixer) {
     return mixer ? std::to_string(mixer->index) + ':' + mixer->name : std::string{};
 }
 
+std::string render_status(const RendererStatus& status) {
+    const auto& output = status.progress.output;
+    std::ostringstream html;
+    html << "<h2>Estado del renderer</h2><p>";
+    switch (status.state) {
+    case State::empty: html << "Esperando una pista por UPnP"; break;
+    case State::buffering: html << "Preparando reproducción"; break;
+    case State::playing: html << "Reproduciendo"; break;
+    case State::paused: html << "En pausa"; break;
+    case State::recovering: html << "Recuperando conexión"; break;
+    case State::failed: html << "Error de reproducción"; break;
+    case State::stopped: html << "Detenido"; break;
+    }
+    html << "</p>";
+    if (!status.error.empty()) html << "<p class=\"message error\">" << escape(status.error) << "</p>";
+    if (output.rate) {
+        html << "<dl><div><dt>Dispositivo activo</dt><dd>" << escape(output.device)
+             << "</dd></div><div><dt>Formato ALSA</dt><dd>" << escape(output.format) << " · "
+             << output.rate << " Hz</dd></div><div><dt>Canales</dt><dd>" << output.channels
+             << "</dd></div><div><dt>Búfer negociado</dt><dd>" << output.buffer_frames << " frames</dd></div>"
+             << "<div><dt>Período negociado</dt><dd>" << output.period_frames << " frames</dd></div>"
+             << "<div><dt>Underruns</dt><dd>" << status.progress.xruns << "</dd></div></dl>";
+    }
+    return html.str();
+}
+
 std::string render_panel(const Settings& settings, std::string_view csrf,
-                         std::string_view message, bool error) {
+                         std::string_view message, bool error, const RendererStatus* status) {
     const auto& audio = settings.audio;
     std::ostringstream html;
     html << page;
@@ -174,12 +224,15 @@ std::string render_panel(const Settings& settings, std::string_view csrf,
         html << "<p role=\"status\" class=\"message" << (error ? " error" : "") << "\">"
              << escape(message) << "</p>";
     }
+    if (status) html << "<section class=\"runtime\" id=\"runtime\">" << render_status(*status) << "</section>";
     html << R"(<div class="layout"><section><header><h2>Salida de audio</h2>
 <p>Los ajustes de salida se aplican al iniciar la próxima sesión.</p></header>)";
     form(html, "/settings", csrf);
-    html << R"(<label>Dispositivo ALSA<input name="device" required maxlength="128" list="devices"
-placeholder="hw:CARD=Lite,DEV=0" value=")" << escape(audio.device) << "\"></label>";
-    devices(html);
+    if (status) {
+        html << "<label>Nombre UPnP<input name=\"name\" required maxlength=\"64\" value=\""
+             << escape(settings.name) << "\"></label><p>El nombre se aplica al reiniciar el renderer.</p>";
+    }
+    device_picker(html, audio.device);
     html << R"(<label>Salida DSD<select name="dsd">)";
     option(html, "off", "Desactivada", audio.dsd == DsdOutput::disabled);
     option(html, "native", "DSD nativo", audio.dsd == DsdOutput::native);
@@ -192,7 +245,9 @@ placeholder="hw:CARD=Lite,DEV=0" value=")" << escape(audio.device) << "\"></labe
     numeric(html, "http_retries", "Reintentos", audio.http_retries, 0, 10, "");
     html << "</div></fieldset><button>Guardar ajustes</button></form></section>";
     mixer_panel(html, settings, csrf);
-    html << "</div></main></body></html>";
+    html << "</div></main>";
+    if (status) html << R"(<script src="/status.js" defer></script>)";
+    html << "</body></html>";
     return html.str();
 }
 

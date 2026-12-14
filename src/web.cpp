@@ -1,6 +1,7 @@
 #include "web.hpp"
 
 #include "panel.hpp"
+#include "upnp.hpp"
 
 #include <arpa/inet.h>
 #include <microhttpd.h>
@@ -27,6 +28,7 @@ struct Server {
     std::string csrf;
     std::string authorization;
     bool local = true;
+    Renderer* renderer = nullptr;
 };
 
 struct Request {
@@ -125,16 +127,18 @@ std::string_view header(MHD_Connection* connection, const char* name) {
 }
 
 MHD_Result response(MHD_Connection* connection, unsigned status, std::string_view body,
-                    bool html = false, const char* location = nullptr) {
+                    bool html = false, const char* location = nullptr, bool script = false) {
     std::unique_ptr<MHD_Response, decltype(&MHD_destroy_response)> result(
         MHD_create_response_from_buffer(body.size(), const_cast<char*>(body.data()), MHD_RESPMEM_MUST_COPY),
         MHD_destroy_response);
     if (!result) return MHD_NO;
-    MHD_add_response_header(result.get(), "Content-Type", html ? "text/html; charset=utf-8" : "text/plain; charset=utf-8");
+    MHD_add_response_header(result.get(), "Content-Type", script ? "text/javascript; charset=utf-8" :
+                            html ? "text/html; charset=utf-8" : "text/plain; charset=utf-8");
     MHD_add_response_header(result.get(), "Cache-Control", "no-store");
     MHD_add_response_header(result.get(), "X-Content-Type-Options", "nosniff");
     MHD_add_response_header(result.get(), "Content-Security-Policy",
-                            "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'");
+                            "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; "
+                            "frame-ancestors 'none'; form-action 'self'; base-uri 'none'");
     if (location) MHD_add_response_header(result.get(), "Location", location);
     if (status == MHD_HTTP_UNAUTHORIZED) {
         MHD_add_response_header(result.get(), "WWW-Authenticate", "Basic realm=\"Sutge-Render\", charset=\"UTF-8\"");
@@ -146,7 +150,11 @@ const char* apply(const Server& server, const Settings& saved, std::string_view 
     if (route == "/settings") {
         auto updated = saved;
         auto& audio = updated.audio;
+        if (const auto name = fields.find("name"); name != fields.end()) updated.name = name->second;
         audio.device = field(fields, "device");
+        if (audio.device.empty()) {
+            if (const auto manual = fields.find("custom_device"); manual != fields.end()) audio.device = manual->second;
+        }
         audio.dsd = parse_dsd_mode(field(fields, "dsd"));
         audio.buffer_ms = parse_unsigned(field(fields, "buffer_ms"), "búfer ALSA");
         audio.period_ms = parse_unsigned(field(fields, "period_ms"), "período ALSA");
@@ -185,6 +193,18 @@ const char* apply(const Server& server, const Settings& saved, std::string_view 
     return "/?saved=mute";
 }
 
+constexpr std::string_view status_script = R"(
+async function updateStatus() {
+    try {
+        const reply = await fetch('/status', {cache: 'no-store'});
+        if (reply.ok) document.querySelector('#runtime').innerHTML = await reply.text();
+    } finally {
+        setTimeout(updateStatus, 1000);
+    }
+}
+setTimeout(updateStatus, 1000);
+)";
+
 MHD_Result request(void* context, MHD_Connection* connection, const char* url,
                    const char* verb, const char*, const char* upload, std::size_t* size, void** state) noexcept {
     const auto& server = *static_cast<const Server*>(context);
@@ -211,6 +231,13 @@ MHD_Result request(void* context, MHD_Connection* connection, const char* url,
             return response(connection, MHD_HTTP_UNAUTHORIZED, "Identifícate para acceder a Sutge-Render");
         }
         const std::string_view route(url), method(verb);
+        const auto status = server.renderer ? std::optional(server.renderer->status()) : std::nullopt;
+        if (method == "GET" && route == "/status" && status) {
+            return response(connection, MHD_HTTP_OK, render_status(*status), true);
+        }
+        if (method == "GET" && route == "/status.js" && server.renderer) {
+            return response(connection, MHD_HTTP_OK, status_script, false, nullptr, true);
+        }
         if (method == "GET" && route == "/") {
             const auto settings = load_settings(server.config);
             const auto* saved = MHD_lookup_connection_value(connection, MHD_GET_ARGUMENT_KIND, "saved");
@@ -220,7 +247,8 @@ MHD_Result request(void* context, MHD_Connection* connection, const char* url,
             if (action == "mixer") message = "Control del mixer guardado.";
             if (action == "volume") message = "Nivel aplicado al dispositivo.";
             if (action == "mute") message = "Silencio actualizado.";
-            return response(connection, MHD_HTTP_OK, render_panel(settings, server.csrf, message, false), true);
+            return response(connection, MHD_HTTP_OK,
+                            render_panel(settings, server.csrf, message, false, status ? &*status : nullptr), true);
         }
         if (method != "POST" || (route != "/settings" && route != "/mixer-select" &&
                                  route != "/volume" && route != "/mute")) {
@@ -240,7 +268,8 @@ MHD_Result request(void* context, MHD_Connection* connection, const char* url,
             }
             return response(connection, MHD_HTTP_SEE_OTHER, "", false, apply(server, saved, route, fields));
         } catch (const std::exception& e) {
-            return response(connection, MHD_HTTP_BAD_REQUEST, render_panel(saved, server.csrf, e.what(), true), true);
+            return response(connection, MHD_HTTP_BAD_REQUEST,
+                            render_panel(saved, server.csrf, e.what(), true, status ? &*status : nullptr), true);
         }
     } catch (const std::exception& e) {
         return response(connection, MHD_HTTP_INTERNAL_SERVER_ERROR, e.what());
@@ -256,14 +285,16 @@ void completed(void*, MHD_Connection*, void** state, MHD_RequestTerminationCode)
 
 } // namespace
 
-int command(std::span<char*> arguments, const std::filesystem::path& config) {
-    std::string_view bind = "127.0.0.1";
+int command(std::span<char*> arguments, const std::filesystem::path& config, bool renderer) {
+    std::string_view bind = renderer ? "0.0.0.0" : "127.0.0.1";
+    std::string interface;
     unsigned port = 8080;
     while (!arguments.empty()) {
         const std::string_view option = arguments.front();
         if (arguments.size() < 2) throw std::invalid_argument("Use web [--bind IPv4] [--port PORT]");
         if (option == "--bind") bind = arguments[1];
         else if (option == "--port") port = parse_unsigned(arguments[1], "puerto");
+        else if (option == "--interface" && renderer) interface = arguments[1];
         else throw std::invalid_argument("Use web [--bind IPv4] [--port PORT]");
         arguments = arguments.subspan(2);
     }
@@ -288,6 +319,14 @@ int command(std::span<char*> arguments, const std::filesystem::path& config) {
     sigaddset(&signals, SIGTERM);
     if (pthread_sigmask(SIG_BLOCK, &signals, nullptr) != 0) {
         throw std::runtime_error("Could not configure signal handling");
+    }
+    std::unique_ptr<Renderer> playback;
+    std::unique_ptr<upnp::Device> upnp_device;
+    if (renderer) {
+        playback = std::make_unique<Renderer>(config);
+        upnp_device = std::make_unique<upnp::Device>(*playback, interface, std::filesystem::absolute(config).string());
+        server.renderer = playback.get();
+        std::cerr << "UPnP renderer: " << upnp_device->name() << " (" << upnp_device->address() << ")\n";
     }
     std::unique_ptr<MHD_Daemon, decltype(&MHD_stop_daemon)> daemon(
         MHD_start_daemon(MHD_USE_INTERNAL_POLLING_THREAD, static_cast<std::uint16_t>(port),

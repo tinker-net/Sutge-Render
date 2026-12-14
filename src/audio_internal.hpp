@@ -62,11 +62,14 @@ public:
     void write(std::span<const unsigned char> input, std::stop_token stop,
                const std::function<void()>& on_write);
     void drain(std::stop_token stop);
+    bool pause();
+    void unpause();
     std::int64_t played() const;
     std::int64_t submitted() const { return submitted_; }
     unsigned rate() const { return actual_.rate; }
     unsigned group() const { return actual_.group; }
     unsigned xruns() const { return xruns_; }
+    const AudioOutputStatus& status() const { return status_; }
 
 private:
     std::string device_;
@@ -75,6 +78,7 @@ private:
     OutputFormat actual_{};
     std::int64_t submitted_ = 0;
     unsigned xruns_ = 0;
+    AudioOutputStatus status_;
     bool marker_ = false;
 };
 

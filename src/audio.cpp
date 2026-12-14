@@ -132,8 +132,11 @@ void validate_audio_options(const AudioOptions& options) {
 struct AudioSession::Impl {
     AudioOptions options;
     std::mutex mutex;
+    std::mutex pause_mutex;
+    std::condition_variable_any pause_changed;
     std::shared_ptr<DecodedTrack> next;
     bool running = false;
+    bool paused = false;
 
     explicit Impl(AudioOptions output) : options(std::move(output)) {
         validate_audio_options(options);
@@ -184,8 +187,18 @@ struct AudioSession::Impl {
         auto first = track->pop(stop);
         std::uint64_t sequence = 0;
 
-        const auto on_write = [&] { timeline.update(output.played(), output.rate(), output.xruns()); };
+        const auto on_write = [&] {
+            std::unique_lock lock(pause_mutex);
+            if (paused && !stop.stop_requested()) {
+                const bool suspended = output.pause();
+                pause_changed.wait(lock, stop, [&] { return !paused; });
+                if (suspended && !stop.stop_requested()) output.unpause();
+            }
+            lock.unlock();
+            timeline.update(output.played(), output.rate(), output.xruns());
+        };
         const auto drain = [&] {
+            on_write();
             output.drain(stop);
             if (stop.stop_requested()) throw Cancelled{};
             timeline.update(output.submitted(), output.rate(), output.xruns(), true);
@@ -201,7 +214,7 @@ struct AudioSession::Impl {
                 timeline.reset();
             }
             timeline.add(output.submitted(),
-                         {track->uri(), ++sequence, 0, first->duration_us, output.xruns()});
+                         {track->uri(), ++sequence, 0, first->duration_us, output.xruns(), output.status()});
 
             const auto alignment = output.group() * format.frame_bytes();
             std::array<unsigned char, 8> partial{};
@@ -258,6 +271,14 @@ void AudioSession::set_next(std::string uri) {
     if (successor) successor->cancel();
 }
 
+void AudioSession::set_paused(bool paused) {
+    {
+        std::lock_guard lock(impl_->pause_mutex);
+        impl_->paused = paused;
+    }
+    impl_->pause_changed.notify_all();
+}
+
 AudioResult AudioSession::play(std::string uri, std::stop_token stop,
                                const std::function<void(const AudioProgress&)>& progress,
                                std::string& error) {
@@ -267,6 +288,7 @@ AudioResult AudioSession::play(std::string uri, std::stop_token stop,
             error = "An audio session is already running";
             return AudioResult::error;
         }
+        set_paused(false);
         impl_->running = true;
     }
 

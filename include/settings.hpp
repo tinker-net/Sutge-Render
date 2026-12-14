@@ -12,6 +12,7 @@ namespace sutge {
 struct Settings {
     AudioOptions audio;
     std::optional<MixerElementId> mixer;
+    std::string name = "Sutge-Render";
 };
 
 std::filesystem::path default_settings_path();

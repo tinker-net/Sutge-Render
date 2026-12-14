@@ -69,6 +69,8 @@ void AlsaOutput::configure(Format source, const AudioOptions& options) {
     check(result, "Selecting exact ALSA rate, format and channels");
     snd_pcm_uframes_t period, capacity;
     check(snd_pcm_get_params(pcm_, &capacity, &period), "Reading ALSA buffering");
+    status_ = {device_, snd_pcm_format_name(actual_.alsa), actual_.rate, actual_.channels, capacity, period,
+               snd_pcm_hw_params_can_pause(params) != 0};
     snd_pcm_sw_params_t* sw;
     snd_pcm_sw_params_alloca(&sw);
     check(snd_pcm_sw_params_current(pcm_, sw), "Reading ALSA software parameters");
@@ -93,6 +95,8 @@ void AlsaOutput::write(std::span<const unsigned char> input, std::stop_token sto
     auto frames = input.size() / frame_bytes;
     std::size_t offset = 0;
     while (frames && !stop.stop_requested()) {
+        on_write();
+        if (stop.stop_requested()) return;
         const auto written = snd_pcm_writei(pcm_, input.data() + offset * frame_bytes, frames);
         if (written == -EAGAIN || written == 0) {
             const auto ready = snd_pcm_wait(pcm_, 50);
@@ -116,6 +120,16 @@ void AlsaOutput::write(std::span<const unsigned char> input, std::stop_token sto
         }
     }
 }
+
+bool AlsaOutput::pause() {
+    if (snd_pcm_state(pcm_) != SND_PCM_STATE_RUNNING) return false;
+    const auto result = snd_pcm_pause(pcm_, 1);
+    if (result == -EPIPE) return false;
+    check(result, "Pausing ALSA");
+    return true;
+}
+
+void AlsaOutput::unpause() { check(snd_pcm_pause(pcm_, 0), "Resuming ALSA playback"); }
 
 std::int64_t AlsaOutput::played() const {
     snd_pcm_sframes_t delay = 0;

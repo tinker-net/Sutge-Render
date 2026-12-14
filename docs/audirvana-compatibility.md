@@ -1,6 +1,9 @@
 # Audirvana interoperability contract
 
-Status: interoperability requirements and acceptance plan. The native audio engine is available through `sutge-play`. All Audirvāna release gates still require target validation.
+Status: interoperability requirements and acceptance plan. `sutge-play renderer`
+starts the web settings panel and UPnP device. SSDP discovery, SOAP control and
+the renderer state machine have automated tests. Arbitrary seek and the actual
+Audirvāna session on a target Raspberry Pi and DAC remain release gates.
 
 Sources:
 - https://help.audirvana.com/en/support/solutions/articles/202000059923-how-to-troubleshoot-upnp-connection-

@@ -21,7 +21,8 @@ void usage() {
     std::cerr << "Usage: sutge-play [--config FILE] [--dsd native|dop|off] [hw:CARD=...,DEV=0] URL [NEXT_URL]\n"
                  "       sutge-play [--config FILE] mixer [hw:CARD=...,DEV=0] [--control NAME INDEX]"
                  " list|get|set PERCENT|mute|unmute\n"
-                 "       sutge-play [--config FILE] web [--bind IPv4] [--port PORT]\n";
+                 "       sutge-play [--config FILE] web [--bind IPv4] [--port PORT]\n"
+                 "       sutge-play [--config FILE] renderer [--interface IFACE] [--bind IPv4] [--port PORT]\n";
 }
 
 void print_control(const sutge::MixerElement& element) {
@@ -204,6 +205,7 @@ int main(int argc, char** argv) {
     try {
         const std::string_view command(args.front());
         if (command == "web") return sutge::web::command(args.subspan(1), config_path(path));
+        if (command == "renderer") return sutge::web::command(args.subspan(1), config_path(path), true);
         if (command == "mixer") return mixer_command(args.subspan(1), path);
         return playback(args, path);
     } catch (const std::exception& error) {

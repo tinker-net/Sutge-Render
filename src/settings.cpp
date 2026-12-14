@@ -63,6 +63,8 @@ void validate_settings(const Settings& settings) {
     const auto& audio = settings.audio;
     require_line(audio.device, 128, "dispositivo ALSA");
     validate_audio_options(audio);
+    require_line(settings.name, 64, "nombre del renderer");
+    if (settings.name.empty()) throw std::invalid_argument("Indica el nombre del renderer");
     if (settings.mixer) {
         require_line(settings.mixer->name, 128, "control del mixer");
         if (settings.mixer->name.empty()) throw std::invalid_argument("Indica el nombre del control");
@@ -81,7 +83,7 @@ Settings load_settings(const std::filesystem::path& path) {
     std::string line;
     while (std::getline(file, line)) {
         const auto equal = line.find('=');
-        if (equal == line.npos || line.size() > 512 || fields.size() >= 8 ||
+        if (equal == line.npos || line.size() > 512 || fields.size() >= 9 ||
             !fields.emplace(line.substr(0, equal), line.substr(equal + 1)).second) {
             throw std::runtime_error("Invalid settings in " + path.string());
         }
@@ -90,6 +92,7 @@ Settings load_settings(const std::filesystem::path& path) {
     auto& audio = result.audio;
     for (const auto& [key, value] : fields) {
         if (key == "device") audio.device = value;
+        else if (key == "name") result.name = value;
         else if (key == "dsd") audio.dsd = parse_dsd_mode(value);
         else if (key == "buffer_ms") audio.buffer_ms = parse_unsigned(value, key);
         else if (key == "period_ms") audio.period_ms = parse_unsigned(value, key);
@@ -111,7 +114,7 @@ Settings load_settings(const std::filesystem::path& path) {
 void save_settings(const std::filesystem::path& path, const Settings& settings) {
     validate_settings(settings);
     const auto& audio = settings.audio;
-    auto data = "device=" + audio.device + "\ndsd=" + std::string(dsd_mode(audio.dsd)) +
+    auto data = "name=" + settings.name + "\ndevice=" + audio.device + "\ndsd=" + std::string(dsd_mode(audio.dsd)) +
                 "\nbuffer_ms=" + std::to_string(audio.buffer_ms) +
                 "\nperiod_ms=" + std::to_string(audio.period_ms) +
                 "\nhttp_stall_seconds=" + std::to_string(audio.http_stall_seconds) +

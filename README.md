@@ -2,14 +2,14 @@
 
 Native C++20 audio renderer engine for Linux and Raspberry Pi. This stage builds
 `sutge-play`, the command-line entry point for exercising the complete HTTP-to-ALSA
-audio path, with a web panel for audio settings and ALSA mixer control.
-The UPnP device and Audirvāna integration are the next stage.
+audio path. Renderer mode serves the web panel and a UPnP AV MediaRenderer
+from the same process. Audirvāna validation on the target hardware is pending.
 See [the interoperability contract](docs/audirvana-compatibility.md).
 
 ## Build on Raspberry Pi OS or DietPi
 
 ```bash
-sudo apt install build-essential cmake pkg-config libcurl4-openssl-dev libasound2-dev libavformat-dev libavcodec-dev libavutil-dev libmicrohttpd-dev
+sudo apt install build-essential cmake pkg-config libcurl4-openssl-dev libasound2-dev libavformat-dev libavcodec-dev libavutil-dev libmicrohttpd-dev libupnp-dev
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
 ctest --test-dir build --output-on-failure
@@ -28,23 +28,29 @@ DSDIFF output is opt-in. Use `--dsd native` or `--dsd dop` before the ALSA
 device for a DAC that supports the selected mode. DSD is passed through as
 packed data. The engine applies neither resampling nor digital volume.
 
-## Web panel
+## Start the renderer
 
 ```bash
-./build/sutge-play web
+./build/sutge-play renderer
 ```
 
-Open `http://127.0.0.1:8080` on the same host. To use it from another device
-on the local network, start the panel with `web --bind 0.0.0.0` and open
-`http://<Pi-IP>:8080`. Use the `sutge` username and the password shown
+Open `http://<Pi-IP>:8080` from your local network. Use the `sutge` username and the password shown
 in the terminal. The optional `SUTGE_WEB_PASSWORD` environment variable sets
 the password for that listener. LAN access uses HTTP and is intended for a
-trusted local network. The default local bind works over SSH port forwarding.
+trusted local network. Set `--bind 127.0.0.1` for a local panel or SSH forwarding.
+UPnP selects a network interface automatically. Use `--interface eth0` or
+`--interface wlan0` to choose one on a multi-interface host.
 
-The panel saves the direct ALSA device, DSD mode, requested ALSA buffer and
-period, HTTP stall timeout and retry count. It also lets you choose the ALSA
-mixer control and apply hardware volume or mute immediately where supported.
-Playback settings apply at the next launch using the saved configuration:
+Choose the ALSA device in the panel, save, and select Sutge-Render in your
+UPnP controller. The panel saves the renderer name, ALSA device, DSD mode,
+requested buffer and period, HTTP stall timeout and retry count. During
+playback it displays the format, rate, actual negotiated ALSA buffer and
+period, and underruns. Hardware volume and mute apply immediately where
+supported. Output and HTTP changes apply after Stop and the next Play.
+Restart the service after renaming it.
+
+The local settings panel remains available with `sutge-play web`, and the saved
+configuration can also be used from the terminal:
 
 ```bash
 ./build/sutge-play "$FIRST_URL" "$SECOND_URL"
@@ -94,6 +100,6 @@ any trailing spaces in the name. Percentages map linearly to the card's volume
 steps. A hardware dB scale or mute switch is reported only when ALSA exposes
 it. A card with no adjustable playback volume can still play audio.
 
-The diagnostic plays finite resources sequentially. Pause, arbitrary seek,
-live-radio decoder reconnection and UPnP RenderingControl are outside this
-revision's interface.
+The renderer supports Play, Stop, NextURI, pause on ALSA devices that support
+it, and hardware RenderingControl. Arbitrary seek and live-radio decoder
+reconnection are pending.
