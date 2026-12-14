@@ -1,6 +1,7 @@
 #include "audio_internal.hpp"
 
 #include <algorithm>
+#include <array>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -191,21 +192,30 @@ struct AudioSession::Impl {
                          {track->uri(), ++sequence, 0, first->duration_us, output.xruns()});
 
             const auto alignment = output.group() * format.frame_bytes();
-            std::vector<unsigned char> remainder;
+            std::array<unsigned char, 8> partial{};
+            if (alignment == 0 || alignment > partial.size()) {
+                throw std::runtime_error("Unsupported device frame alignment");
+            }
+            std::size_t carried = 0;
             for (auto block = std::move(first); block; block = track->pop(stop)) {
                 if (block->format != format) throw std::runtime_error("Audio format changed within track");
-                if (!remainder.empty()) {
-                    remainder.insert(remainder.end(), block->samples.begin(), block->samples.end());
-                    remainder.swap(block->samples);
+                auto samples = std::span<const unsigned char>(block->samples);
+                if (carried) {
+                    const auto fill = std::min(alignment - carried, samples.size());
+                    std::copy_n(samples.begin(), fill, partial.begin() + carried);
+                    carried += fill;
+                    if (carried != alignment) continue;
+                    output.write(std::span(partial).first(alignment), stop, on_write);
+                    samples = samples.subspan(fill);
                 }
-                const auto aligned = block->samples.size() / alignment * alignment;
-                const auto samples = std::span(block->samples);
-                output.write(samples.first(aligned), stop, on_write);
+                const auto aligned = samples.size() / alignment * alignment;
+                if (aligned) output.write(samples.first(aligned), stop, on_write);
                 const auto tail = samples.subspan(aligned);
-                remainder.assign(tail.begin(), tail.end());
+                std::copy(tail.begin(), tail.end(), partial.begin());
+                carried = tail.size();
                 if (stop.stop_requested()) throw Cancelled{};
             }
-            if (!remainder.empty()) throw std::runtime_error("Track ends with an incomplete DSD output word");
+            if (carried) throw std::runtime_error("Track ends with an incomplete DSD output word");
             ReadyTrack successor;
             try {
                 successor = take_next(stop);

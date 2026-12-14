@@ -83,12 +83,16 @@ void AlsaOutput::configure(Format source, DsdOutput dsd) {
 
 void AlsaOutput::write(std::span<const unsigned char> input, std::stop_token stop,
                        const std::function<void()>& on_write) {
-    const auto bytes = pack(input, source_, actual_, marker_);
+    std::vector<unsigned char> bytes;
+    if (actual_.packing != Packing::pcm32) {
+        bytes = pack(input, source_, actual_, marker_);
+        input = bytes;
+    }
     const auto frame_bytes = actual_.sample_bytes * actual_.channels;
-    auto frames = bytes.size() / frame_bytes;
+    auto frames = input.size() / frame_bytes;
     std::size_t offset = 0;
     while (frames && !stop.stop_requested()) {
-        const auto written = snd_pcm_writei(pcm_, bytes.data() + offset * frame_bytes, frames);
+        const auto written = snd_pcm_writei(pcm_, input.data() + offset * frame_bytes, frames);
         if (written == -EAGAIN || written == 0) {
             const auto ready = snd_pcm_wait(pcm_, 50);
             if (ready != -EPIPE && ready != -ESTRPIPE && ready != -EINTR) check(ready, "Waiting for ALSA");
