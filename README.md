@@ -1,15 +1,49 @@
 # Sutge-Render
 
-Experimental Linux UPnP AV renderer for high-fidelity audio, targeting Raspberry Pi and Audirvāna interoperability.
+Native C++20 audio renderer engine for Linux and Raspberry Pi. This stage builds
+`sutge-play`, the command-line entry point for exercising the complete HTTP-to-ALSA
+audio path. The UPnP device and Audirvāna integration are the next stage.
+See [the interoperability contract](docs/audirvana-compatibility.md).
 
-## Design goals (not yet implemented)
-- C++20, libupnp, libcurl, FFmpeg and direct ALSA.
-- No implicit resampling or software volume.
-- Native DSD and DoP only after hardware validation.
-- Bounded buffering, cancellable I/O and explicit transport state.
-- Retry transient HTTP failures; resume finite resources only after validating range and resource identity. Live streams reconnect without pretending continuity.
-- Gapless transitions for compatible formats.
-- Fault injection, reproducible tests and systemd integration.
+## Build on Raspberry Pi OS or DietPi
 
-## Status
-Initial development. Not yet a functional UPnP renderer.
+```bash
+sudo apt install build-essential cmake pkg-config libcurl4-openssl-dev libasound2-dev libavformat-dev libavcodec-dev libavutil-dev
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
+```
+
+With a direct ALSA device and one or two HTTP(S) audio URLs:
+
+```bash
+./build/sutge-play hw:CARD=D10s,DEV=0 "$FIRST_URL" "$SECOND_URL"
+```
+
+DSDIFF output is opt-in. Use `--dsd native` or `--dsd dop` before the ALSA
+device for a DAC that supports the selected mode. DSD is passed through as
+packed data. The engine applies neither resampling nor digital volume.
+
+## Audio path
+
+- A bounded libcurl buffer feeds FFmpeg through a cancellable custom I/O
+  context. Continuation after an interrupted finite response requires an exact
+  range and a stable strong ETag. If the origin replaces a resource, ignores
+  the range or offers no validator, playback reports an error instead of
+  replaying or splicing unverified data.
+- Decode workers normalize integer PCM without changing sample values and pass
+  interleaved DSDIFF bytes through without decoding to PCM. ALSA chooses an
+  exact rate, channel count and compatible integer representation on a
+  `hw:` device.
+- A single ALSA writer plays the current track. A separate bounded decode
+  queue can preload the next one. When the format matches and the next
+  track is ready, the writer keeps the same device stream. Position derives
+  from frames submitted minus ALSA's queued hardware delay.
+- Native tests exercise interrupted HTTP transfers, PCM sample equality,
+  DSDIFF and DoP packing, and byte continuity through ALSA's file sink.
+  Playback timing, hardware DSD and multi-hour stability still require
+  measurement on the target Raspberry Pi and DAC.
+
+The diagnostic plays finite resources sequentially. Pause, arbitrary seek,
+live-radio decoder reconnection, hardware mixer control and wire-level
+UPnP are outside this revision's interface.

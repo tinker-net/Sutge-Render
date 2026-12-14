@@ -1,0 +1,226 @@
+#include "audio_internal.hpp"
+#include "server.hpp"
+
+#include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string_view>
+
+using namespace sutge;
+using namespace sutge::audio;
+
+namespace {
+
+using Bytes = std::vector<unsigned char>;
+
+void word(std::string& out, std::uint64_t value, unsigned bytes, bool big_endian = false) {
+    for (unsigned byte = 0; byte < bytes; ++byte) {
+        const auto shift = (big_endian ? bytes - 1 - byte : byte) * 8;
+        out.push_back(static_cast<char>(value >> shift));
+    }
+}
+
+std::string wave(unsigned bits, unsigned rate, const std::string& samples, bool extensible = false,
+                 unsigned valid_bits = 0) {
+    const auto sample_bytes = bits / 8;
+    const auto alignment = sample_bytes * 2;
+    std::string format;
+    word(format, extensible ? 0xfffe : 1, 2);
+    word(format, 2, 2);
+    word(format, rate, 4);
+    word(format, rate * alignment, 4);
+    word(format, alignment, 2);
+    word(format, bits, 2);
+    if (extensible) {
+        word(format, 22, 2);
+        word(format, valid_bits ? valid_bits : bits, 2);
+        word(format, 3, 4);
+        format.append("\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71", 16);
+    }
+
+    std::string body = "WAVEfmt ";
+    word(body, format.size(), 4);
+    body += format;
+    body += "JUNK";
+    word(body, 3, 4);
+    body.append("abc\0", 4);
+    body += "data";
+    word(body, samples.size(), 4);
+    body += samples;
+    std::string file = "RIFF";
+    word(file, body.size(), 4);
+    return file + body;
+}
+
+void verify_padded_wave() {
+    std::string pcm;
+    for (unsigned i = 0; i < 2048; ++i) word(pcm, (i * 0x7ce941u) & 0xffffff00u, 4);
+    const auto fixture = wave(32, 192000, pcm, true, 24);
+    HttpServer server([&](int client, const std::string&) { HttpServer::ok(client, fixture); });
+    Bytes decoded;
+    decode(server.base() + "/wave", false, {}, [&](Block block) {
+        check(block.format.rate == 192000 && block.format.channels == 2);
+        decoded.insert(decoded.end(), block.samples.begin(), block.samples.end());
+    });
+    check(decoded == Bytes(pcm.begin(), pcm.end()));
+}
+
+std::string dff_chunk(std::string tag, const std::string& value) {
+    word(tag, value.size(), 8, true);
+    tag += value;
+    if (value.size() & 1) tag.push_back(0);
+    return tag;
+}
+
+std::string dff(const std::string& samples) {
+    std::string rate, channels, version;
+    word(version, 0x01050000, 4, true);
+    word(rate, 2822400, 4, true);
+    word(channels, 2, 2, true);
+    channels += "SLFTSRGT";
+    const auto properties = "SND " + dff_chunk("FS  ", rate) + dff_chunk("CHNL", channels) +
+                            dff_chunk("CMPR", std::string("DSD \x03") + "DSD");
+    return dff_chunk("FRM8", "DSD " + dff_chunk("FVER", version) +
+                            dff_chunk("PROP", properties) + dff_chunk("DSD ", samples));
+}
+
+void verify_wave(unsigned bits, unsigned rate, bool extensible) {
+    Bytes expected;
+    std::string source;
+    const unsigned size = bits / 8;
+    for (unsigned i = 0; i < 8194; ++i) {
+        auto value = i == 0 ? 0x80000000u : i * 0x77aecc89u;
+        value &= 0xffffffffu << (32 - bits);
+        word(source, value >> (32 - bits), size);
+        for (unsigned byte = 0; byte < 4; ++byte) expected.push_back(value >> (byte * 8));
+    }
+    const auto fixture = wave(bits, rate, source, extensible);
+    HttpServer server([&](int client, const std::string&) { HttpServer::ok(client, fixture); });
+    Bytes decoded, output;
+    bool marker = false;
+    decode(server.base() + "/wave", false, {}, [&](Block block) {
+        check((block.format == Format{Encoding::pcm, rate, 2, bits}));
+        decoded.insert(decoded.end(), block.samples.begin(), block.samples.end());
+        const auto preferred = output_formats(block.format, DsdOutput::disabled).front();
+        const auto converted = pack(block.samples, block.format, preferred, marker);
+        output.insert(output.end(), converted.begin(), converted.end());
+    });
+    check(decoded == expected);
+    check(output == Bytes(source.begin(), source.end()));
+}
+
+void verify_dsd() {
+    const Format format{Encoding::dsd, 352800, 2, 1};
+    const Bytes data{0x01, 0x81, 0x02, 0x82, 0x03, 0x83, 0x04, 0x84};
+    const auto fixture = dff({data.begin(), data.end()});
+    const auto truncated = fixture.substr(0, fixture.size() - 2);
+    HttpServer server([&](int client, const std::string& request) {
+        HttpServer::ok(client, request.starts_with("GET /truncated ") ? truncated : fixture);
+    });
+
+    Bytes decoded;
+    decode(server.base() + "/dff", true, {}, [&](Block block) {
+        check(block.format == format);
+        decoded.insert(decoded.end(), block.samples.begin(), block.samples.end());
+    });
+    check(decoded == data);
+
+    bool marker = false;
+    const auto native = output_formats(format, DsdOutput::native);
+    check(native.front().alsa == SND_PCM_FORMAT_DSD_U32_BE && native.front().rate == 88200);
+    check((pack(decoded, format, native[0], marker) == Bytes{1, 2, 3, 4, 0x81, 0x82, 0x83, 0x84}));
+    check((pack(decoded, format, native[1], marker) == Bytes{4, 3, 2, 1, 0x84, 0x83, 0x82, 0x81}));
+    const auto dop = output_formats(format, DsdOutput::dop);
+    check(dop.front().rate == 176400);
+    marker = false;
+    auto first = pack(std::span(decoded).first(4), format, dop.front(), marker);
+    auto second = pack(std::span(decoded).last(4), format, dop.front(), marker);
+    check((first == Bytes{2, 1, 0x05, 0x82, 0x81, 0x05}));
+    check((second == Bytes{4, 3, 0xfa, 0x84, 0x83, 0xfa}));
+    bool rejected = false;
+    try {
+        decode(server.base() + "/dff", false, {}, [](Block) {});
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    check(rejected);
+    rejected = false;
+    try {
+        decode(server.base() + "/truncated", true, {}, [](Block) {});
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    check(rejected);
+}
+
+void verify_alsa_sequence() {
+    char directory[] = "/tmp/sutge-audio-test-XXXXXX";
+    check(mkdtemp(directory) != nullptr);
+    const auto temp = std::filesystem::path(directory);
+    const auto config = temp / "alsa.conf";
+    const auto capture = temp / "samples.raw";
+    std::ofstream(config) <<
+        "pcm.hw {\n"
+        " @args [ CARD DEV ]\n"
+        " @args.CARD { type string }\n"
+        " @args.DEV { type integer }\n"
+        " type file\n"
+        " slave.pcm { type null }\n"
+        " format raw\n"
+        " file \"" << capture.string() << "\"\n"
+        "}\n";
+    check(setenv("ALSA_CONFIG_PATH", config.c_str(), 1) == 0);
+
+    std::string first, second;
+    for (unsigned i = 0; i < 8194; ++i) {
+        word(first, i * 0x7ce941u, 3);
+        word(second, i * 0x50c5d3u, 3);
+    }
+    const auto a = wave(24, 48000, first);
+    const auto b = wave(24, 48000, second);
+    HttpServer server([&](int client, const std::string& request) {
+        if (request.starts_with("GET /missing ")) {
+            HttpServer::send_text(client, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+        } else {
+            HttpServer::ok(client, request.starts_with("GET /second ") ? b : a);
+        }
+    });
+    std::vector<std::uint64_t> tracks;
+    std::string error;
+    AudioSession session({"hw:TEST,0"});
+    session.set_next(server.base() + "/second");
+    const auto result = session.play(server.base() + "/first", {}, [&](const AudioProgress& progress) {
+        if (tracks.empty() || tracks.back() != progress.track) tracks.push_back(progress.track);
+        check(progress.xruns == 0);
+    }, error);
+    if (!error.empty()) std::cerr << error << '\n';
+    check(result == AudioResult::eof);
+    check((tracks == std::vector<std::uint64_t>{1, 2}));
+
+    const auto read_capture = [&] {
+        std::ifstream stream(capture, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
+    };
+    check(read_capture() == first + second);
+
+    session.set_next(server.base() + "/missing");
+    const auto failed_next = session.play(server.base() + "/first", {}, {}, error);
+    check(failed_next == AudioResult::error && error.find("HTTP 404") != error.npos);
+    check(read_capture() == first);
+    std::filesystem::remove_all(temp);
+}
+
+} // namespace
+
+int main() {
+    for (auto rate : {44100u, 48000u, 88200u, 96000u, 176400u, 192000u, 352800u, 384000u}) {
+        for (auto bits : {16u, 24u, 32u}) {
+            verify_wave(bits, rate, false);
+            verify_wave(bits, rate, true);
+        }
+    }
+    verify_padded_wave();
+    verify_dsd();
+    verify_alsa_sequence();
+}

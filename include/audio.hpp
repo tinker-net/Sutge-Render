@@ -1,12 +1,47 @@
 #pragma once
-#include <atomic>
+
 #include <cstdint>
-#include <string>
 #include <functional>
+#include <memory>
+#include <stop_token>
+#include <string>
+
 namespace sutge {
-struct AudioProgress { int rate=0; std::int64_t frames=0; };
+
+enum class DsdOutput { disabled, native, dop };
 enum class AudioResult { eof, cancelled, error };
-AudioResult play_pcm(const std::string& uri,const std::string& device,
- const std::atomic<bool>& cancel,const std::function<void(AudioProgress)>& progress,
- std::string& error);
-}
+
+struct AudioOptions {
+    std::string device;
+    DsdOutput dsd = DsdOutput::disabled;
+};
+
+struct AudioProgress {
+    std::string uri;
+    std::uint64_t track = 0;
+    std::int64_t elapsed_us = 0;
+    std::int64_t duration_us = -1;
+    unsigned xruns = 0;
+};
+
+// One audio output and one active playback thread. The caller runs play() on
+// that thread and may replace the prefetched successor from another thread.
+class AudioSession {
+public:
+    explicit AudioSession(AudioOptions options);
+    ~AudioSession();
+
+    AudioSession(const AudioSession&) = delete;
+    AudioSession& operator=(const AudioSession&) = delete;
+
+    void set_next(std::string uri);
+    AudioResult play(std::string uri, std::stop_token stop,
+                     const std::function<void(const AudioProgress&)>& progress,
+                     std::string& error);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace sutge

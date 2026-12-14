@@ -1,123 +1,275 @@
-#include "audio.hpp"
-#include <alsa/asoundlib.h>
-extern "C" {
-#include <libavformat/avformat.h>
-#include <libavcodec/avcodec.h>
-#include <libavutil/samplefmt.h>
-#include <libavutil/error.h>
-}
+#include "audio_internal.hpp"
+
 #include <algorithm>
-#include <chrono>
-#include <cstring>
-#include <memory>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <optional>
 #include <stdexcept>
-#include <vector>
 #include <thread>
+#include <utility>
+
 namespace sutge {
 namespace {
-std::string av_error(int rc){char b[AV_ERROR_MAX_STRING_SIZE]; av_strerror(rc,b,sizeof b);return b;}
-void avcheck(int rc){if(rc<0)throw std::runtime_error(av_error(rc));}
-void alsacheck(int rc){if(rc<0)throw std::runtime_error(snd_strerror(rc));}
-struct Input { AVFormatContext* p=nullptr; ~Input(){avformat_close_input(&p);} };
-struct Codec { AVCodecContext* p=nullptr; ~Codec(){avcodec_free_context(&p);} };
-struct Packet { AVPacket* p=av_packet_alloc(); ~Packet(){av_packet_free(&p);} };
-struct Frame { AVFrame* p=av_frame_alloc(); ~Frame(){av_frame_free(&p);} };
-struct Pcm {
- snd_pcm_t* p=nullptr; int rate=0, channels=0; AVSampleFormat format=AV_SAMPLE_FMT_NONE;
- ~Pcm(){if(p){snd_pcm_drop(p);snd_pcm_close(p);}}
- void open(const std::string& device,int r,int ch, AVSampleFormat fmt){
-  if(p){if(rate!=r||channels!=ch||format!=fmt)throw std::runtime_error("PCM format changed within track");return;}
-  if(ch<1||ch>2||r<=0)throw std::runtime_error("Unsupported PCM layout");
-  snd_pcm_format_t af;
-  if(fmt==AV_SAMPLE_FMT_S16)af=SND_PCM_FORMAT_S16_LE;
-  else if(fmt==AV_SAMPLE_FMT_S32)af=SND_PCM_FORMAT_S32_LE;
-  else throw std::runtime_error("Only signed integer PCM is supported; no implicit conversion");
-  alsacheck(snd_pcm_open(&p,device.c_str(),SND_PCM_STREAM_PLAYBACK,SND_PCM_NONBLOCK));
-  snd_pcm_hw_params_t* hw; snd_pcm_hw_params_alloca(&hw);
-  alsacheck(snd_pcm_hw_params_any(p,hw));
-  alsacheck(snd_pcm_hw_params_set_rate_resample(p,hw,0));
-  alsacheck(snd_pcm_hw_params_set_access(p,hw,SND_PCM_ACCESS_RW_INTERLEAVED));
-  alsacheck(snd_pcm_hw_params_set_format(p,hw,af));
-  alsacheck(snd_pcm_hw_params_set_channels(p,hw,ch));
-  alsacheck(snd_pcm_hw_params_set_rate(p,hw,r,0));
-  unsigned buffer=100000,period=20000;
-  alsacheck(snd_pcm_hw_params_set_buffer_time_near(p,hw,&buffer,nullptr));
-  alsacheck(snd_pcm_hw_params_set_period_time_near(p,hw,&period,nullptr));
-  alsacheck(snd_pcm_hw_params(p,hw));
-  alsacheck(snd_pcm_prepare(p));rate=r;channels=ch;format=fmt;
- }
+
+using audio::Block;
+using audio::Format;
+
+struct Cancelled {};
+
+class DecodedTrack {
+public:
+    DecodedTrack(std::string uri, bool allow_dsd)
+        : uri_(std::move(uri)), worker_([this, allow_dsd](std::stop_token stop) {
+              try {
+                  audio::decode(uri_, allow_dsd, stop, [&](Block block) {
+                      std::unique_lock lock(mutex_);
+                      if (!changed_.wait(lock, stop, [&] { return queue_.size() < max_blocks; })) {
+                          throw Cancelled{};
+                      }
+                      if (stop.stop_requested()) throw Cancelled{};
+                      queue_.push_back(std::move(block));
+                      changed_.notify_all();
+                  });
+              } catch (const Cancelled&) {
+              } catch (...) {
+                  failure_ = std::current_exception();
+              }
+              {
+                  std::lock_guard lock(mutex_);
+                  done_ = true;
+              }
+              changed_.notify_all();
+          }) {}
+
+    const std::string& uri() const { return uri_; }
+    void cancel() { worker_.request_stop(); }
+
+    std::optional<Block> pop(std::stop_token stop) {
+        std::unique_lock lock(mutex_);
+        changed_.wait(lock, stop, [&] { return done_ || !queue_.empty(); });
+        if (stop.stop_requested()) throw Cancelled{};
+        if (!queue_.empty()) {
+            auto result = std::move(queue_.front());
+            queue_.pop_front();
+            changed_.notify_all();
+            return result;
+        }
+        if (done_ && failure_) std::rethrow_exception(failure_);
+        return std::nullopt;
+    }
+
+private:
+    static constexpr std::size_t max_blocks = 16;
+    std::string uri_;
+    std::mutex mutex_;
+    std::condition_variable_any changed_;
+    std::deque<Block> queue_;
+    std::exception_ptr failure_;
+    bool done_ = false;
+    std::jthread worker_;
 };
-}
-AudioResult play_pcm(const std::string& uri,const std::string& device,const std::atomic<bool>& cancel,
- const std::function<void(AudioProgress)>& progress,std::string& error){
- try {
-  if(device.rfind("hw:",0)!=0)throw std::runtime_error("Explicit ALSA hw: device required");
-  if(uri.rfind("http://",0)!=0&&uri.rfind("https://",0)!=0)throw std::runtime_error("HTTP(S) URI required");
-  Input in;in.p=avformat_alloc_context();if(!in.p)throw std::bad_alloc();
-  in.p->interrupt_callback={[](void* p)->int{return static_cast<const std::atomic<bool>*>(p)->load()?1:0;},const_cast<std::atomic<bool>*>(&cancel)};
-  AVDictionary* options=nullptr;
-  av_dict_set(&options,"rw_timeout","10000000",0);
-  av_dict_set(&options,"protocol_whitelist","http,https,tcp,tls",0);
-  int rc=avformat_open_input(&in.p,uri.c_str(),nullptr,&options);av_dict_free(&options);avcheck(rc);
-  avcheck(avformat_find_stream_info(in.p,nullptr));
-  int stream=av_find_best_stream(in.p,AVMEDIA_TYPE_AUDIO,-1,-1,nullptr,0);avcheck(stream);
-  auto* par=in.p->streams[stream]->codecpar;
-  if(par->codec_id==AV_CODEC_ID_DSD_LSBF||par->codec_id==AV_CODEC_ID_DSD_MSBF||
-     par->codec_id==AV_CODEC_ID_DSD_LSBF_PLANAR||par->codec_id==AV_CODEC_ID_DSD_MSBF_PLANAR)
-    throw std::runtime_error("Native DSD not yet enabled");
-  auto* decoder=avcodec_find_decoder(par->codec_id);if(!decoder)throw std::runtime_error("No decoder");
-  Codec codec;codec.p=avcodec_alloc_context3(decoder);if(!codec.p)throw std::bad_alloc();
-  avcheck(avcodec_parameters_to_context(codec.p,par));avcheck(avcodec_open2(codec.p,decoder,nullptr));
-  Packet packet;Frame frame;if(!packet.p||!frame.p)throw std::bad_alloc();
-  Pcm pcm;std::int64_t written=0;
-  auto receive=[&]{
-   while(!cancel){
-    int n=avcodec_receive_frame(codec.p,frame.p);
-    if(n==AVERROR(EAGAIN)||n==AVERROR_EOF)return;
-    avcheck(n);
-    auto fmt=static_cast<AVSampleFormat>(frame.p->format);
-    auto packed=av_get_packed_sample_fmt(fmt);
-    int ch=frame.p->ch_layout.nb_channels,rate=frame.p->sample_rate;
-    pcm.open(device,rate,ch,packed);
-    int bytes=av_get_bytes_per_sample(packed);
-    std::vector<unsigned char> interleaved;
-    const unsigned char* data=frame.p->extended_data[0];
-    if(av_sample_fmt_is_planar(fmt)){
-     interleaved.resize(static_cast<size_t>(frame.p->nb_samples)*ch*bytes);
-     for(int i=0;i<frame.p->nb_samples;++i)for(int c=0;c<ch;++c)
-      std::memcpy(interleaved.data()+(static_cast<size_t>(i)*ch+c)*bytes,frame.p->extended_data[c]+static_cast<size_t>(i)*bytes,bytes);
-     data=interleaved.data();
+
+struct Boundary {
+    std::int64_t start;
+    AudioProgress progress;
+};
+
+class Timeline {
+public:
+    explicit Timeline(const std::function<void(const AudioProgress&)>& report) : report_(report) {}
+
+    void add(std::int64_t start, AudioProgress progress) {
+        entries_.push_back({start, std::move(progress)});
     }
-    int offset=0;
-    while(offset<frame.p->nb_samples&&!cancel){
-     auto w=snd_pcm_writei(pcm.p,data+static_cast<size_t>(offset)*ch*bytes,frame.p->nb_samples-offset);
-     if(w==-EAGAIN||w==0){snd_pcm_wait(pcm.p,50);continue;}
-     if(w<0)throw std::runtime_error(std::string("ALSA output interrupted: ")+snd_strerror(static_cast<int>(w)));
-     offset+=static_cast<int>(w);written+=w;
-     snd_pcm_sframes_t delay=0;if(snd_pcm_delay(pcm.p,&delay)<0)delay=0;
-     progress({rate,std::max<std::int64_t>(0,written-std::max<snd_pcm_sframes_t>(0,delay))});
+
+    void reset() {
+        entries_.clear();
+        reported_frames_ = 0;
     }
-    av_frame_unref(frame.p);
-   }
-  };
-  while(!cancel){
-   rc=av_read_frame(in.p,packet.p);
-   if(rc==AVERROR_EOF)break;avcheck(rc);
-   if(packet.p->stream_index==stream){avcheck(avcodec_send_packet(codec.p,packet.p));receive();}
-   av_packet_unref(packet.p);
-  }
-  if(cancel)return AudioResult::cancelled;
-  avcheck(avcodec_send_packet(codec.p,nullptr));receive();
-  if(cancel)return AudioResult::cancelled;
-  if(!pcm.p)throw std::runtime_error("No PCM frames");
-  while(!cancel){
-   rc=snd_pcm_drain(pcm.p);
-   if(rc==0)break;
-   if(rc==-EAGAIN){std::this_thread::sleep_for(std::chrono::milliseconds(20));continue;}
-   alsacheck(rc);
-  }
-  if(cancel)return AudioResult::cancelled;
-  progress({pcm.rate,written});return AudioResult::eof;
- }catch(const std::exception& e){error=e.what();return cancel?AudioResult::cancelled:AudioResult::error;}
+
+    void update(std::int64_t rendered, unsigned rate, unsigned xruns, bool force = false) {
+        while (entries_.size() > 1 && entries_[1].start <= rendered) {
+            entries_.pop_front();
+        }
+        if (entries_.empty() || rendered < entries_.front().start) return;
+        auto& current = entries_.front();
+        const auto frames = rendered - current.start;
+        const auto first = current.progress.track != last_track_;
+        if (first || force || frames - reported_frames_ >= rate / 20) {
+            reported_frames_ = frames;
+            last_track_ = current.progress.track;
+            current.progress.xruns = xruns;
+            current.progress.elapsed_us = frames / rate * 1000000 + frames % rate * 1000000 / rate;
+            if (report_) report_(current.progress);
+        }
+    }
+
+private:
+    const std::function<void(const AudioProgress&)>& report_;
+    std::deque<Boundary> entries_;
+    std::int64_t reported_frames_ = 0;
+    std::uint64_t last_track_ = 0;
+};
+
+} // namespace
+
+struct AudioSession::Impl {
+    AudioOptions options;
+    std::mutex mutex;
+    std::shared_ptr<DecodedTrack> next;
+    bool running = false;
+
+    explicit Impl(AudioOptions output) : options(std::move(output)) {
+        if (!options.device.starts_with("hw:") || options.device.size() == 3) {
+            throw std::invalid_argument("An explicit ALSA hw: device is required");
+        }
+    }
+
+    std::shared_ptr<DecodedTrack> make_track(std::string uri) const {
+        return std::make_shared<DecodedTrack>(std::move(uri), options.dsd != DsdOutput::disabled);
+    }
+
+    struct ReadyTrack {
+        std::shared_ptr<DecodedTrack> track;
+        std::optional<Block> first;
+    };
+
+    ReadyTrack take_next(std::stop_token stop) {
+        for (;;) {
+            std::shared_ptr<DecodedTrack> candidate;
+            {
+                std::lock_guard lock(mutex);
+                candidate = next;
+            }
+            if (!candidate) return {};
+            std::optional<Block> first;
+            std::exception_ptr error;
+            try {
+                first = candidate->pop(stop);
+            } catch (const Cancelled&) {
+                throw;
+            } catch (...) {
+                error = std::current_exception();
+            }
+            {
+                std::lock_guard lock(mutex);
+                if (candidate != next) continue;
+                next.reset();
+            }
+            if (error) std::rethrow_exception(error);
+            return {std::move(candidate), std::move(first)};
+        }
+    }
+
+    void run(std::string uri, std::stop_token stop,
+             const std::function<void(const AudioProgress&)>& report) {
+        audio::AlsaOutput output(options.device);
+        Timeline timeline(report);
+        std::optional<Format> active_format;
+        auto track = make_track(std::move(uri));
+        auto first = track->pop(stop);
+        std::uint64_t sequence = 0;
+
+        const auto on_write = [&] { timeline.update(output.played(), output.rate(), output.xruns()); };
+        const auto drain = [&] {
+            output.drain(stop);
+            if (stop.stop_requested()) throw Cancelled{};
+            timeline.update(output.submitted(), output.rate(), output.xruns(), true);
+        };
+
+        while (track && !stop.stop_requested()) {
+            if (!first) throw std::runtime_error("No decoded audio frames");
+            const auto format = first->format;
+            if (active_format != format) {
+                if (active_format) drain();
+                output.configure(format, options.dsd);
+                active_format = format;
+                timeline.reset();
+            }
+            timeline.add(output.submitted(),
+                         {track->uri(), ++sequence, 0, first->duration_us, output.xruns()});
+
+            const auto alignment = output.group() * format.frame_bytes();
+            std::vector<unsigned char> remainder;
+            for (auto block = std::move(first); block; block = track->pop(stop)) {
+                if (block->format != format) throw std::runtime_error("Audio format changed within track");
+                if (!remainder.empty()) {
+                    remainder.insert(remainder.end(), block->samples.begin(), block->samples.end());
+                    remainder.swap(block->samples);
+                }
+                const auto aligned = block->samples.size() / alignment * alignment;
+                const auto samples = std::span(block->samples);
+                output.write(samples.first(aligned), stop, on_write);
+                const auto tail = samples.subspan(aligned);
+                remainder.assign(tail.begin(), tail.end());
+                if (stop.stop_requested()) throw Cancelled{};
+            }
+            if (!remainder.empty()) throw std::runtime_error("Track ends with an incomplete DSD output word");
+            ReadyTrack successor;
+            try {
+                successor = take_next(stop);
+            } catch (const Cancelled&) {
+                throw;
+            } catch (...) {
+                // A failed preload must not discard the current track's audible tail.
+                drain();
+                throw;
+            }
+            track = std::move(successor.track);
+            first = std::move(successor.first);
+        }
+        if (stop.stop_requested()) throw Cancelled{};
+        if (active_format) drain();
+    }
+};
+
+AudioSession::AudioSession(AudioOptions options) : impl_(std::make_unique<Impl>(std::move(options))) {}
+AudioSession::~AudioSession() = default;
+
+void AudioSession::set_next(std::string uri) {
+    auto successor = uri.empty() ? nullptr : impl_->make_track(std::move(uri));
+    {
+        std::lock_guard lock(impl_->mutex);
+        std::swap(impl_->next, successor);
+    }
+    if (successor) successor->cancel();
 }
+
+AudioResult AudioSession::play(std::string uri, std::stop_token stop,
+                               const std::function<void(const AudioProgress&)>& progress,
+                               std::string& error) {
+    {
+        std::lock_guard lock(impl_->mutex);
+        if (impl_->running) {
+            error = "An audio session is already running";
+            return AudioResult::error;
+        }
+        impl_->running = true;
+    }
+
+    error.clear();
+    auto result = AudioResult::eof;
+    try {
+        if (stop.stop_requested()) throw Cancelled{};
+        impl_->run(std::move(uri), stop, progress);
+    } catch (const Cancelled&) {
+        result = AudioResult::cancelled;
+    } catch (const std::exception& e) {
+        error = e.what();
+        result = stop.stop_requested() ? AudioResult::cancelled : AudioResult::error;
+    } catch (...) {
+        error = "Unhandled audio callback failure";
+        result = AudioResult::error;
+    }
+    std::shared_ptr<DecodedTrack> pending;
+    {
+        std::lock_guard lock(impl_->mutex);
+        pending = std::move(impl_->next);
+        impl_->running = false;
+    }
+    if (pending) pending->cancel();
+    return result;
 }
+
+} // namespace sutge

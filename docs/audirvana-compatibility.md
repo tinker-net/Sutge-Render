@@ -1,6 +1,6 @@
 # Audirvana interoperability contract
 
-Status: requirements and acceptance plan, not implemented or certified.
+Status: interoperability requirements and acceptance plan. The native audio engine is available through `sutge-play`. All Audirvāna release gates still require target validation.
 
 Sources:
 - https://help.audirvana.com/en/support/solutions/articles/202000059923-how-to-troubleshoot-upnp-connection-
