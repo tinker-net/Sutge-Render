@@ -5,6 +5,7 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/error.h>
+#include <libavutil/intreadwrite.h>
 #include <libavutil/samplefmt.h>
 }
 
@@ -103,6 +104,136 @@ struct Stream {
         hold(std::move(first.bytes));
     }
 };
+
+struct DffCancelled {};
+
+class DffInput {
+public:
+    DffInput(Stream& stream, std::stop_token stop) : stream_(stream), stop_(stop) {}
+
+    void read(std::span<unsigned char> bytes) {
+        while (!bytes.empty()) {
+            const auto part = stream_.read(bytes.size(), stop_);
+            if (part.bytes.empty()) {
+                if (stop_.stop_requested()) throw DffCancelled{};
+                auto error = stream_.http->error();
+                throw std::runtime_error(error.empty() ? "Truncated DSDIFF stream" : error);
+            }
+            std::ranges::copy(part.bytes, bytes.begin());
+            bytes = bytes.subspan(part.bytes.size());
+        }
+    }
+
+    void skip(std::uint64_t size) {
+        std::array<unsigned char, 8192> scratch;
+        while (size) {
+            const auto count = std::min<std::uint64_t>(size, scratch.size());
+            read(std::span(scratch).first(count));
+            size -= count;
+        }
+    }
+
+private:
+    Stream& stream_;
+    std::stop_token stop_;
+};
+
+struct DffChunk {
+    std::array<unsigned char, 12> header;
+    std::uint64_t size;
+
+    bool is(const char* tag) const { return std::memcmp(header.data(), tag, 4) == 0; }
+    std::uint64_t padded_size() const { return size + (size & 1); }
+};
+
+DffChunk dff_chunk(DffInput& input, std::uint64_t& remaining) {
+    DffChunk chunk;
+    if (remaining < chunk.header.size()) throw std::runtime_error("Invalid DSDIFF chunk header");
+    input.read(chunk.header);
+    remaining -= chunk.header.size();
+    chunk.size = AV_RB64(chunk.header.data() + 4);
+    if (chunk.size > remaining || chunk.padded_size() > remaining) {
+        throw std::runtime_error("DSDIFF chunk exceeds its container");
+    }
+    remaining -= chunk.padded_size();
+    return chunk;
+}
+
+void dff_properties(DffInput& input, const DffChunk& properties, Format& format, bool& uncompressed) {
+    if (properties.size < 4) throw std::runtime_error("Invalid DSDIFF property chunk");
+    std::array<unsigned char, 4> value;
+    input.read(value);
+    if (std::memcmp(value.data(), "SND ", 4)) {
+        input.skip(properties.padded_size() - 4);
+        return;
+    }
+    auto remaining = properties.size - 4;
+    while (remaining) {
+        const auto chunk = dff_chunk(input, remaining);
+        std::size_t consumed = 0;
+        if (chunk.is("FS  ") || chunk.is("CMPR")) {
+            if (chunk.size < value.size()) throw std::runtime_error("Invalid DSDIFF sound property");
+            input.read(value);
+            consumed = value.size();
+            if (chunk.is("FS  ")) {
+                const auto rate = AV_RB32(value.data());
+                if (!rate || rate % 8) throw std::runtime_error("Invalid DSDIFF sample rate");
+                format.rate = rate / 8;
+            } else {
+                uncompressed = std::memcmp(value.data(), "DSD ", 4) == 0;
+            }
+        } else if (chunk.is("CHNL")) {
+            if (chunk.size < 2) throw std::runtime_error("Invalid DSDIFF channel layout");
+            input.read(std::span(value).first(2));
+            consumed = 2;
+            format.channels = AV_RB16(value.data());
+            if (format.channels < 1 || format.channels > 2 || chunk.size < 2 + 4 * format.channels) {
+                throw std::runtime_error("Unsupported DSDIFF channel layout");
+            }
+        }
+        input.skip(chunk.padded_size() - consumed);
+    }
+    input.skip(properties.size & 1);
+}
+
+void decode_dff(DffInput& input, std::uint64_t remaining, std::int64_t start,
+                const Submit& submit) {
+    Format format{Encoding::dsd, 0, 0, 1};
+    bool uncompressed = false;
+    while (remaining) {
+        const auto chunk = dff_chunk(input, remaining);
+        if (chunk.is("PROP")) {
+            dff_properties(input, chunk, format, uncompressed);
+            continue;
+        }
+        if (chunk.is("DST ")) throw std::runtime_error("Compressed DST is not supported");
+        if (!chunk.is("DSD ")) {
+            input.skip(chunk.padded_size());
+            continue;
+        }
+        if (!format.rate || !format.channels || !uncompressed) {
+            throw std::runtime_error("DSDIFF stream has incomplete sound properties");
+        }
+        if (!chunk.size || chunk.size % format.channels) throw std::runtime_error("Invalid DSDIFF audio length");
+        const auto frames = static_cast<std::int64_t>(chunk.size / format.channels);
+        auto skip = av_rescale_rnd(start, format.rate, 1000000, AV_ROUND_DOWN);
+        if (skip < 0 || skip >= frames) throw std::runtime_error("Seek target is outside the track");
+        skip -= skip % 4;
+        input.skip(static_cast<std::uint64_t>(skip) * format.channels);
+        const auto duration_us = av_rescale(frames, 1000000, format.rate);
+        const auto start_us = av_rescale(skip, 1000000, format.rate);
+        for (auto left = frames - skip; left > 0;) {
+            const auto count = std::min<std::int64_t>(left, 4096);
+            Block block{format, duration_us, std::vector<unsigned char>(count * format.channels), start_us};
+            input.read(block.samples);
+            submit(std::move(block));
+            left -= count;
+        }
+        // The DSD chunk defines the end of the audio even if HTTP remains open.
+        return;
+    }
+    throw std::runtime_error("DSDIFF stream has no audio chunk");
+}
 
 struct RangeSeekFailed {};
 
@@ -296,17 +427,6 @@ std::int64_t duration_us(const AVStream& stream, const AVFormatContext& input) {
     return input.duration == AV_NOPTS_VALUE ? -1 : input.duration;
 }
 
-void emit_dsd(const AVPacket& packet, Format format, std::int64_t duration, std::size_t skip, const Submit& submit) {
-    if (packet.size % format.channels) throw std::runtime_error("Partial DSD frame");
-    constexpr unsigned max_frames = 4096;
-    auto bytes = std::span(packet.data, static_cast<std::size_t>(packet.size)).subspan(skip * format.frame_bytes());
-    while (!bytes.empty()) {
-        const auto part = bytes.first(std::min(bytes.size(), std::size_t(max_frames * format.frame_bytes())));
-        submit({format, duration, {part.begin(), part.end()}});
-        bytes = bytes.subspan(part.size());
-    }
-}
-
 std::uint32_t sample(const unsigned char* bytes, AVSampleFormat packed) {
     if (packed == AV_SAMPLE_FMT_S16) {
         std::uint16_t value;
@@ -357,7 +477,7 @@ void emit_pcm(const AVFrame& frame, Format format, std::int64_t duration, int sk
     }
 }
 
-void decode_segment(Input& reader, const AudioSource& source, bool allow_dsd, std::stop_token stop,
+void decode_segment(Input& reader, const AudioSource& source, std::stop_token stop,
                     const Submit& submit, bool reconnected, bool fast_seek,
                     std::optional<HttpStream::Resource>& identity) {
     auto* input = reader.open();
@@ -368,11 +488,10 @@ void decode_segment(Input& reader, const AudioSource& source, bool allow_dsd, st
     auto& parameters = *stream.codecpar;
     reader.normalize_pcm_parameters(parameters);
     const auto codec_id = parameters.codec_id;
-    const bool dsd = dsd_codec(codec_id);
-    if (dsd && (!allow_dsd || source.live || codec_id != AV_CODEC_ID_DSD_MSBF)) {
-        throw std::runtime_error("DSD output disabled or unsupported DSD layout; expected interleaved DSDIFF");
+    if (dsd_codec(codec_id)) {
+        throw std::runtime_error("Unsupported DSD stream; expected finite interleaved DSDIFF");
     }
-    if (!dsd && !pcm_codec(codec_id) && codec_id != AV_CODEC_ID_FLAC && codec_id != AV_CODEC_ID_ALAC) {
+    if (!pcm_codec(codec_id) && codec_id != AV_CODEC_ID_FLAC && codec_id != AV_CODEC_ID_ALAC) {
         throw std::runtime_error(std::string("Unsupported lossless integer audio format: ") +
                                  avcodec_get_name(codec_id));
     }
@@ -384,13 +503,12 @@ void decode_segment(Input& reader, const AudioSource& source, bool allow_dsd, st
         throw std::runtime_error("Unsupported audio format or channel layout");
     }
 
-    const Format format{dsd ? Encoding::dsd : Encoding::pcm, static_cast<unsigned>(parameters.sample_rate),
-                        static_cast<unsigned>(parameters.ch_layout.nb_channels),
-                        dsd ? 1u : static_cast<unsigned>(bits)};
+    const Format format{Encoding::pcm, static_cast<unsigned>(parameters.sample_rate),
+                        static_cast<unsigned>(parameters.ch_layout.nb_channels), static_cast<unsigned>(bits)};
     auto expected = pcm_codec(codec_id) && parameters.block_align > 0
         ? reader.wav_frames(static_cast<unsigned>(parameters.block_align)) : std::nullopt;
     if (!expected && stream.duration != AV_NOPTS_VALUE &&
-        (pcm_codec(codec_id) || codec_id == AV_CODEC_ID_FLAC || dsd)) {
+        (pcm_codec(codec_id) || codec_id == AV_CODEC_ID_FLAC)) {
         expected = av_rescale_q(stream.duration, stream.time_base, AVRational{1, static_cast<int>(format.rate)});
     }
     const auto duration = source.live ? -1 : expected ?
@@ -399,7 +517,6 @@ void decode_segment(Input& reader, const AudioSource& source, bool allow_dsd, st
     if (skip_frames < 0 || (expected && !source.live && skip_frames && skip_frames >= *expected)) {
         throw std::runtime_error("Seek target is outside the track");
     }
-    if (dsd) skip_frames -= skip_frames % 4;
     const auto start_us = av_rescale(skip_frames, 1000000, format.rate);
     std::int64_t frames = 0;
     if (fast_seek && skip_frames && expected && pcm_codec(codec_id) &&
@@ -420,18 +537,14 @@ void decode_segment(Input& reader, const AudioSource& source, bool allow_dsd, st
     };
     std::unique_ptr<AVPacket, FreePacket> packet(av_packet_alloc());
     if (!packet) throw std::bad_alloc();
-    std::unique_ptr<AVCodecContext, FreeCodec> codec;
-    std::unique_ptr<AVFrame, FreeFrame> frame;
-    if (!dsd) {
-        const auto* decoder = avcodec_find_decoder(codec_id);
-        if (!decoder) throw std::runtime_error("No decoder available");
-        codec.reset(avcodec_alloc_context3(decoder));
-        frame.reset(av_frame_alloc());
-        if (!codec || !frame) throw std::bad_alloc();
-        codec->err_recognition = AV_EF_CRCCHECK | AV_EF_EXPLODE;
-        check(avcodec_parameters_to_context(codec.get(), &parameters), "Configuring PCM decoder");
-        check(avcodec_open2(codec.get(), decoder, nullptr), "Opening PCM decoder");
-    }
+    const auto* decoder = avcodec_find_decoder(codec_id);
+    if (!decoder) throw std::runtime_error("No decoder available");
+    std::unique_ptr<AVCodecContext, FreeCodec> codec(avcodec_alloc_context3(decoder));
+    std::unique_ptr<AVFrame, FreeFrame> frame(av_frame_alloc());
+    if (!codec || !frame) throw std::bad_alloc();
+    codec->err_recognition = AV_EF_CRCCHECK | AV_EF_EXPLODE;
+    check(avcodec_parameters_to_context(codec.get(), &parameters), "Configuring PCM decoder");
+    check(avcodec_open2(codec.get(), decoder, nullptr), "Opening PCM decoder");
 
     const auto receive = [&] {
         while (!stop.stop_requested()) {
@@ -458,15 +571,9 @@ void decode_segment(Input& reader, const AudioSource& source, bool allow_dsd, st
                 if (!aligned) break;
                 av_shrink_packet(packet.get(), aligned);
             }
-            if (dsd) {
-                const auto samples = packet->size / format.channels;
-                const auto skip = std::min<std::int64_t>(skip_frames, samples);
-                skip_frames -= skip;
-                emit_dsd(*packet, format, duration, skip, deliver);
-                frames += samples;
-            } else if (skip_frames && pcm_codec(codec_id) && parameters.block_align > 0 &&
-                       packet->size % parameters.block_align == 0 &&
-                       skip_frames >= packet->size / parameters.block_align) {
+            if (skip_frames && pcm_codec(codec_id) && parameters.block_align > 0 &&
+                packet->size % parameters.block_align == 0 &&
+                skip_frames >= packet->size / parameters.block_align) {
                 const auto samples = packet->size / parameters.block_align;
                 skip_frames -= samples;
                 frames += samples;
@@ -478,10 +585,8 @@ void decode_segment(Input& reader, const AudioSource& source, bool allow_dsd, st
         av_packet_unref(packet.get());
     }
     if (stop.stop_requested()) return;
-    if (!dsd) {
-        check(avcodec_send_packet(codec.get(), nullptr), "Flushing PCM decoder");
-        receive();
-    }
+    check(avcodec_send_packet(codec.get(), nullptr), "Flushing PCM decoder");
+    receive();
     reader.finish();
     if (stop.stop_requested()) return;
     if (source.live && reader.boundary()) return;
@@ -501,6 +606,28 @@ void decode(const AudioSource& source, bool allow_dsd, std::stop_token stop, con
     }
     if (source.start_us < 0 || (source.live && source.start_us)) throw std::invalid_argument("Invalid seek target");
     auto stream = std::make_unique<Stream>(source, retries, stall_seconds);
+    if (!source.live) {
+        constexpr std::size_t form_header_size = 16;
+        std::vector<unsigned char> header;
+        while (header.size() < form_header_size) {
+            auto part = stream->read(form_header_size - header.size(), stop);
+            header.insert(header.end(), part.bytes.begin(), part.bytes.end());
+            if (part.status != HttpStream::Status::running) break;
+        }
+        if (header.size() == form_header_size && std::memcmp(header.data(), "FRM8", 4) == 0 &&
+            std::memcmp(header.data() + 12, "DSD ", 4) == 0) {
+            if (!allow_dsd) throw std::runtime_error("DSD output disabled");
+            const auto size = AV_RB64(header.data() + 4);
+            if (size < 4 || size > INT64_MAX) throw std::runtime_error("Invalid DSDIFF form length");
+            DffInput reader(*stream, stop);
+            try {
+                decode_dff(reader, size - 4, source.start_us, submit);
+            } catch (const DffCancelled&) {
+            }
+            return;
+        }
+        stream->hold(std::move(header));
+    }
     bool reconnected = false;
     bool fast_seek = true;
     std::optional<HttpStream::Resource> identity;
@@ -508,7 +635,7 @@ void decode(const AudioSource& source, bool allow_dsd, std::stop_token stop, con
         {
             Input reader(*stream, stop);
             try {
-                decode_segment(reader, source, allow_dsd, stop, submit, reconnected, fast_seek, identity);
+                decode_segment(reader, source, stop, submit, reconnected, fast_seek, identity);
             } catch (const RangeSeekFailed&) {
                 fast_seek = false;
             } catch (const std::exception&) {
@@ -525,7 +652,7 @@ void decode(const AudioSource& source, bool allow_dsd, std::stop_token stop, con
         // Retry the seek sequentially against that same validated identity.
         Stream sequential(source, retries, stall_seconds);
         Input reader(sequential, stop);
-        decode_segment(reader, source, allow_dsd, stop, submit, reconnected, false, identity);
+        decode_segment(reader, source, stop, submit, reconnected, false, identity);
         return;
     }
 }

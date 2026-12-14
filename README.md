@@ -1,6 +1,6 @@
 # Sutge-Render
 
-[0.1.0-preview.2](https://github.com/tinker-net/Sutge-Render/releases/tag/v0.1.0-preview.2) is the current preview.
+[0.1.0-preview.3](https://github.com/tinker-net/Sutge-Render/releases/tag/v0.1.0-preview.3) is the current preview.
 
 Native C++20 audio renderer engine for Linux and Raspberry Pi. This stage builds
 `sutge-play`, the command-line entry point for exercising the complete HTTP-to-ALSA
@@ -65,8 +65,8 @@ or `~/.config/sutge-render/settings.conf`. Pass `--config FILE` before
 
 ## Audio path
 
-- A 4 MiB HTTP buffer per source feeds FFmpeg through a cancellable custom I/O
-  context. Playback can begin as soon as the first frames are ready. The current
+- A 4 MiB HTTP buffer per source feeds FFmpeg for PCM containers and the
+  streaming DSDIFF reader for DFF. Playback can begin as soon as the first frames are ready. The current
   and prefetched sources have separate buffers. The capacity uses the
   [MPD default for its internal audio buffer](https://mpd.readthedocs.io/en/stable/user.html#buffer-settings)
   as a reference for memory sizing. Continuation after an interrupted finite

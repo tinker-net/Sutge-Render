@@ -115,10 +115,13 @@ void verify_wave(unsigned bits, unsigned rate, bool extensible) {
 void verify_dsd() {
     const Format format{Encoding::dsd, 352800, 2, 1};
     const Bytes data{0x01, 0x81, 0x02, 0x82, 0x03, 0x83, 0x04, 0x84};
-    const auto fixture = dff({data.begin(), data.end()});
+    const std::string samples(data.begin(), data.end());
+    const auto fixture = dff(samples);
+    const auto seekable = dff(samples + samples);
     const auto truncated = fixture.substr(0, fixture.size() - 2);
     HttpServer server([&](int client, const std::string& request) {
-        HttpServer::ok(client, request.starts_with("GET /truncated ") ? truncated : fixture);
+        if (request.starts_with("GET /seek ")) HttpServer::ok(client, seekable);
+        else HttpServer::ok(client, request.starts_with("GET /truncated ") ? truncated : fixture);
     });
 
     Bytes decoded;
@@ -127,6 +130,12 @@ void verify_dsd() {
         decoded.insert(decoded.end(), block.samples.begin(), block.samples.end());
     });
     check(decoded == data);
+    Bytes seek_result;
+    decode(AudioSource{server.base() + "/seek", false, 13}, true, {}, [&](Block block) {
+        check(block.duration_us == 23 && block.start_us == 11);
+        seek_result.insert(seek_result.end(), block.samples.begin(), block.samples.end());
+    });
+    check(seek_result == data);
 
     bool marker = false;
     const auto native = output_formats(format, DsdOutput::native);
@@ -154,6 +163,34 @@ void verify_dsd() {
         rejected = true;
     }
     check(rejected);
+}
+
+void verify_streaming_dsd() {
+    std::string samples(512 * 1024, '\0');
+    for (std::size_t i = 0; i < samples.size(); ++i) samples[i] = static_cast<char>(i * 73);
+    const auto fixture = dff(samples);
+    const auto split = fixture.size() / 2;
+    std::atomic<bool> got_audio{false};
+    HttpServer server([&](int client, const std::string&) {
+        HttpServer::send_text(client, "HTTP/1.1 200 OK\r\nContent-Type: audio/dff\r\n\r\n");
+        HttpServer::send_text(client, std::string_view(fixture).substr(0, split));
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!got_audio && std::chrono::steady_clock::now() < limit) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        HttpServer::send_text(client, std::string_view(fixture).substr(split));
+        // The sender leaves the HTTP response open even after the last sample.
+        pollfd socket{client, POLLIN, 0};
+        poll(&socket, 1, 4000);
+    });
+
+    std::string result;
+    decode(server.base() + "/music.dff", true, {}, [&](Block block) {
+        check((block.format == Format{Encoding::dsd, 352800, 2, 1}));
+        result.append(block.samples.begin(), block.samples.end());
+        got_audio = true;
+    }, 0, 1);
+    check(result == samples);
 }
 
 void verify_seek() {
@@ -331,6 +368,7 @@ int main() {
     }
     verify_padded_wave();
     verify_dsd();
+    verify_streaming_dsd();
     verify_seek();
     verify_live();
     verify_alsa_sequence();
