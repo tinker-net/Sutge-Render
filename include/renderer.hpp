@@ -1,12 +1,13 @@
 #pragma once
 
 #include "settings.hpp"
-#include "transport.hpp"
 
 #include <filesystem>
 #include <memory>
 
 namespace sutge {
+
+enum class State { empty, stopped, buffering, playing, paused, failed };
 
 struct Media {
     std::string uri;

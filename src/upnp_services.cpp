@@ -1,7 +1,5 @@
 #include "upnp.hpp"
 
-#include "av_control.hpp"
-
 #include <ixml.h>
 
 #include <algorithm>
@@ -19,6 +17,7 @@ namespace {
 constexpr Argument instance{"InstanceID", "A_ARG_TYPE_InstanceID"};
 constexpr Argument channel{"Channel", "A_ARG_TYPE_Channel"};
 constexpr Argument connection{"ConnectionID", "A_ARG_TYPE_ConnectionID"};
+constexpr auto normal_play_mode = "NORMAL";
 
 const Action transport[] = {
     {"SetAVTransportURI", {instance, {"CurrentURI", "AVTransportURI"}, {"CurrentURIMetaData", "AVTransportURIMetaData"}}, {}},
@@ -95,7 +94,7 @@ std::string constraints(std::string_view name) {
         return result + "</allowedValueList>";
     };
     if (name == channel.variable) return list({"Master"});
-    if (name == "CurrentPlayMode") return list({"NORMAL"});
+    if (name == "CurrentPlayMode") return list({normal_play_mode});
     if (name == "TransportPlaySpeed") return list({"1"});
     if (name == "A_ARG_TYPE_SeekMode") return list({"REL_TIME", "ABS_TIME"});
     if (name == "TransportState") return list({"STOPPED", "PLAYING", "PAUSED_PLAYBACK", "TRANSITIONING", "NO_MEDIA_PRESENT"});
@@ -153,6 +152,22 @@ std::int64_t seek_time(std::string_view text) {
         }
     }
     return (std::int64_t(hours) * 3600 + minutes * 60 + seconds) * 1000000 + fraction;
+}
+
+std::string_view transport_state(State state) {
+    switch (state) {
+    case State::empty: return "NO_MEDIA_PRESENT";
+    case State::stopped:
+    case State::failed: return "STOPPED";
+    case State::buffering: return "TRANSITIONING";
+    case State::playing: return "PLAYING";
+    case State::paused: return "PAUSED_PLAYBACK";
+    }
+    return "STOPPED";
+}
+
+std::string_view transport_status(State state) {
+    return state == State::failed ? "ERROR_OCCURRED" : "OK";
 }
 
 bool live_metadata(const std::string& metadata) {
@@ -236,7 +251,7 @@ Values av_transport(Renderer& renderer, std::string_view action, const Values& i
         return {};
     }
     if (action == "SetPlayMode") {
-        if (set_play_mode(value(input, "NewPlayMode"))) throw Fault(712, "Play mode not supported");
+        if (value(input, "NewPlayMode") != normal_play_mode) throw Fault(712, "Play mode not supported");
         return {};
     }
     const auto state = renderer.status();
@@ -245,7 +260,7 @@ Values av_transport(Renderer& renderer, std::string_view action, const Values& i
     const auto loaded = state.current.uri.empty() ? "0" : "1";
     if (action == "GetTransportInfo") return {{"CurrentTransportState", std::string(transport_state(state.state))},
         {"CurrentTransportStatus", std::string(transport_status(state.state))}, {"CurrentSpeed", "1"}};
-    if (action == "GetTransportSettings") return {{"PlayMode", "NORMAL"}, {"RecQualityMode", "NOT_IMPLEMENTED"}};
+    if (action == "GetTransportSettings") return {{"PlayMode", normal_play_mode}, {"RecQualityMode", "NOT_IMPLEMENTED"}};
     if (action == "GetDeviceCapabilities") return {{"PlayMedia", "NETWORK"},
         {"RecMedia", "NOT_IMPLEMENTED"}, {"RecQualityModes", "NOT_IMPLEMENTED"}};
     if (action == "GetCurrentTransportActions") return {{"Actions", available_actions(state)}};
@@ -433,7 +448,7 @@ std::string event(Renderer& renderer, Service service) {
                  variable("CurrentTransportActions", available_actions(status)) +
                  variable("AVTransportURI", status.current.uri) + variable("AVTransportURIMetaData", status.current.metadata) +
                  variable("CurrentTrackURI", status.current.uri) + variable("CurrentTrackMetaData", status.current.metadata) +
-                 variable("CurrentPlayMode", "NORMAL") +
+                 variable("CurrentPlayMode", normal_play_mode) +
                  variable("CurrentTrack", status.current.uri.empty() ? "0" : "1") +
                  variable("NumberOfTracks", status.current.uri.empty() ? "0" : "1") +
                  variable("CurrentTrackDuration", time_string(status.progress.duration_us)) +

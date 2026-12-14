@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 
 using namespace sutge;
@@ -48,18 +49,23 @@ std::string wave() {
     word(16, 2);
     content += "data";
     word(size, 4);
-    content.append(size, '\0');
+    for (unsigned i = 0; i < size; ++i) content += static_cast<char>(i * 13);
     return content;
 }
 
-void controls(const std::filesystem::path& directory) {
-    const auto config = directory / "settings.conf";
-    const auto card = directory / "alsa.conf";
+void test_output(const std::filesystem::path& directory) {
     const auto capture = directory / "capture.raw";
+    const auto card = directory / "alsa.conf";
     std::ofstream(card) <<
         "pcm.hw { @args [ CARD DEV ] @args.CARD { type string } @args.DEV { type integer }\n"
         " type file slave.pcm { type null } format raw file \"" << capture.string() << "\" }\n";
     check(setenv("ALSA_CONFIG_PATH", card.c_str(), 1) == 0);
+}
+
+void controls(const std::filesystem::path& directory) {
+    test_output(directory);
+    const auto config = directory / "settings.conf";
+    const auto capture = directory / "capture.raw";
     Settings settings;
     settings.audio.device = "hw:CARD=TEST,DEV=0";
     settings.name = "Sala & DAC";
@@ -80,7 +86,17 @@ void controls(const std::filesystem::path& directory) {
                 "CurrentPresetNameList") == "FactoryDefaults");
     check(description(settings.name, "uuid:example").find("Sala &amp; DAC") != std::string::npos);
 
-    check(value(dispatch(renderer, Service::connection, "GetProtocolInfo", {}), "Sink").find("audio/wav") != std::string::npos);
+    const auto sink = [&] { return value(dispatch(renderer, Service::connection, "GetProtocolInfo", {}), "Sink"); };
+    check(sink().find("audio/wav") != std::string::npos && sink().find("audio/dff") == std::string::npos);
+    for (const auto mode : {DsdOutput::native, DsdOutput::dop}) {
+        settings.audio.dsd = mode;
+        save_settings(config, settings);
+        check(sink().find("http-get:*:audio/dff:*") != std::string::npos);
+        check(event(renderer, Service::connection).find("http-get:*:audio/dff:*") != std::string::npos);
+    }
+    settings.audio.dsd = DsdOutput::disabled;
+    save_settings(config, settings);
+    check(sink().find("audio/dff") == std::string::npos);
     check(value(dispatch(renderer, Service::rendering, "GetVolume",
                          {{"InstanceID", "0"}, {"Channel", "Master"}}), "CurrentVolume") == "100");
     fault(501, [&] { dispatch(renderer, Service::rendering, "SetVolume",
@@ -198,7 +214,12 @@ void discover(const Device& device) {
 }
 
 void wire(const std::filesystem::path& directory) {
-    Renderer renderer(directory / "wire.conf");
+    test_output(directory);
+    const auto config = directory / "wire.conf";
+    Settings settings;
+    settings.audio.device = "hw:CARD=TEST,DEV=0";
+    save_settings(config, settings);
+    Renderer renderer(config);
     Device device(renderer, "", "test-wire");
     discover(device);
     const auto url = "http://" + device.address();
@@ -245,13 +266,28 @@ void wire(const std::filesystem::path& directory) {
     };
     await_event("NO_MEDIA_PRESENT");
     const auto av = service_type(Service::transport);
-    const auto set = request(url + "/AVTransport/control",
-        "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><u:SetAVTransportURI xmlns:u=\"" +
-        av + "\"><InstanceID>0</InstanceID><CurrentURI>http://127.0.0.1/test.wav</CurrentURI>"
-        "<CurrentURIMetaData></CurrentURIMetaData></u:SetAVTransportURI></s:Body></s:Envelope>",
-        av + "#SetAVTransportURI");
+    const auto action = [&](const std::string& name, const std::string& arguments) {
+        return request(url + "/AVTransport/control",
+            "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><u:" + name +
+            " xmlns:u=\"" + av + "\"><InstanceID>0</InstanceID>" + arguments +
+            "</u:" + name + "></s:Body></s:Envelope>", av + '#' + name);
+    };
+    const auto fixture = wave();
+    HttpServer http([&](int client, const std::string&) { HttpServer::ok(client, fixture); });
+    const auto set = action("SetAVTransportURI", "<CurrentURI>" + http.base() +
+        "/library.wav</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>");
     check(set.find("SetAVTransportURIResponse") != std::string::npos);
     await_event("STOPPED");
+    check(action("Play", "<Speed>1</Speed>").find("PlayResponse") != std::string::npos);
+    for (unsigned i = 0; i < 100 && renderer.status().state != State::stopped &&
+         renderer.status().state != State::failed; ++i) std::this_thread::sleep_for(15ms);
+    const auto status = renderer.status();
+    if (!status.error.empty()) std::cerr << status.error << '\n';
+    check(status.state == State::stopped && status.progress.elapsed_us == 250000);
+    std::ifstream capture(directory / "capture.raw", std::ios::binary);
+    const std::string samples((std::istreambuf_iterator<char>(capture)), std::istreambuf_iterator<char>());
+    check(samples == fixture.substr(44));
+    check(action("GetPositionInfo", "").find("<RelTime>00:00:00.250</RelTime>") != std::string::npos);
     check(UpnpRenewSubscription(client, &timeout, sid) == UPNP_E_SUCCESS);
     check(UpnpUnSubscribe(client, sid) == UPNP_E_SUCCESS);
     check(UpnpUnRegisterClient(client) == UPNP_E_SUCCESS);

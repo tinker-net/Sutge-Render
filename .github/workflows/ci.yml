@@ -25,12 +25,22 @@ jobs:
           curl --noproxy '*' --fail --silent --show-error --retry 5 --retry-connrefused \
             --retry-delay 1 --max-time 3 http://127.0.0.1/ -o panel.html || { cat panel.log; exit 1; }
           grep -F 'Ajustes del motor' panel.html
-      - name: Check preview version
+      - name: Check release version
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/v')
         run: |
           tag=${GITHUB_REF_NAME#release/}
           test "$(build/sutge-play --version)" = "Sutge-Render ${tag#v}"
-  preview:
+      - name: Check address, undefined behavior and leaks
+        if: matrix.runner == 'ubuntu-24.04' && github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/v')
+        run: |
+          cmake -S . -B build-audit -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_FLAGS='-Wall -Wextra -Wpedantic -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie' \
+            -DCMAKE_EXE_LINKER_FLAGS='-fsanitize=address,undefined -no-pie' \
+            -DCMAKE_SHARED_LINKER_FLAGS='-fsanitize=address,undefined'
+          cmake --build build-audit --parallel 4
+          SUTGE_REQUIRE_UPNP_WIRE=1 ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+            ctest --test-dir build-audit --output-on-failure
+  release:
     if: github.repository == 'tinker-net/Sutge-Render' && github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/v')
     needs: test
     runs-on: ubuntu-24.04
@@ -38,12 +48,16 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
-      - name: Publish reviewed preview
+      - name: Publish verified release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag=${GITHUB_REF_NAME#release/}
-          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-preview\.[0-9]+$ ]]
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-preview\.[0-9]+)?$ ]]
+          flags=(--latest)
+          if [[ "$tag" == *-preview.* ]]; then
+            flags=(--prerelease --latest=false)
+          fi
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "Sutge-Render ${tag#v}" --prerelease --latest=false \
+            --title "Sutge-Render ${tag#v}" "${flags[@]}" \
             --notes-file "docs/releases/${tag#v}.md"

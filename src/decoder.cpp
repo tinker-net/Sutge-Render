@@ -276,11 +276,12 @@ class Input {
 public:
     Input(Stream& stream, std::stop_token token)
         : stream_(stream), stop_(token) {
-        avio_buffer_ = static_cast<unsigned char*>(av_malloc(32 * 1024));
-        if (!avio_buffer_) throw std::bad_alloc();
-        io_ = avio_alloc_context(avio_buffer_, 32 * 1024, 0, this, &Input::read, nullptr, &Input::seek);
+        constexpr int buffer_size = 32 * 1024;
+        auto* buffer = static_cast<unsigned char*>(av_malloc(buffer_size));
+        if (!buffer) throw std::bad_alloc();
+        io_ = avio_alloc_context(buffer, buffer_size, 0, this, &Input::read, nullptr, &Input::seek);
         if (!io_) {
-            av_free(avio_buffer_);
+            av_free(buffer);
             throw std::bad_alloc();
         }
         io_->seekable = 0;
@@ -430,7 +431,6 @@ private:
     bool boundary_ = false;
     bool clean_eof_ = false;
     bool seek_failed_ = false;
-    unsigned char* avio_buffer_ = nullptr;
     AVIOContext* io_ = nullptr;
     AVFormatContext* in_ = nullptr;
 };

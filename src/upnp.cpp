@@ -180,8 +180,9 @@ struct Device::Impl {
                     std::lock_guard lock(events);
                     const auto latest = event(renderer, service);
                     if (latest != xml) continue;
-                    UpnpNotifyExt(handle, uid.c_str(), service_id(service).c_str(), dom.get());
-                    previous[i] = std::move(xml);
+                    if (UpnpNotifyExt(handle, uid.c_str(), service_id(service).c_str(), dom.get()) == UPNP_E_SUCCESS) {
+                        previous[i] = std::move(xml);
+                    }
                 } catch (const std::exception&) {
                     // A disappearing card or transient settings read is retried on the next poll.
                 }

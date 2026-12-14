@@ -207,7 +207,6 @@ std::string render_status(const RendererStatus& status) {
     case State::buffering: html << "Preparando reproducción"; break;
     case State::playing: html << "Reproduciendo"; break;
     case State::paused: html << "En pausa"; break;
-    case State::recovering: html << "Recuperando conexión"; break;
     case State::failed: html << "Error de reproducción"; break;
     case State::stopped: html << "Detenido"; break;
     }

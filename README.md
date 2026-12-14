@@ -1,12 +1,11 @@
 # Sutge-Render
 
-[0.1.0-preview.6](https://github.com/tinker-net/Sutge-Render/releases/tag/v0.1.0-preview.6) is the current preview.
+[Sutge-Render 0.2.0](https://github.com/tinker-net/Sutge-Render/releases/tag/v0.2.0) is the current release.
 
-Native C++20 audio renderer engine for Linux and Raspberry Pi. This stage builds
-`sutge-play`, the command-line entry point for exercising the complete HTTP-to-ALSA
-audio path. Renderer mode serves the web panel and a UPnP AV MediaRenderer
-from the same process. Audirvāna validation on the target hardware is pending.
-See [the interoperability contract](docs/audirvana-compatibility.md).
+Sutge-Render is a native C++20 UPnP AV renderer for Linux and Raspberry Pi.
+`sutge-play renderer` runs the renderer and its configuration panel in one
+process. `sutge-play URL` plays an HTTP(S) source directly through ALSA.
+See the [Audirvāna interoperability audit](docs/audirvana-compatibility.md).
 
 ## Build on Raspberry Pi OS or DietPi
 
@@ -15,6 +14,7 @@ sudo apt install build-essential cmake pkg-config libcurl4-openssl-dev libasound
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
 ctest --test-dir build --output-on-failure
+sudo cmake --install build
 ```
 
 For the E30II on the target Raspberry Pi, list the devices with `aplay -l`.
@@ -80,8 +80,8 @@ or `~/.config/sutge-render/settings.conf`. Pass `--config FILE` before
 ## Audio path
 
 - A 4 MiB HTTP buffer per source feeds FFmpeg for PCM containers and the
-  streaming DSDIFF reader for DFF. Playback can begin as soon as the first frames are ready. The current
-  and prefetched sources have separate buffers. The capacity uses the
+  streaming DSDIFF reader for DFF. Playback can begin as soon as the first
+  frames are ready. The current and prefetched sources have separate buffers. The capacity uses the
   [MPD default for its internal audio buffer](https://mpd.readthedocs.io/en/stable/user.html#buffer-settings)
   as a reference for memory sizing. Continuation after an interrupted finite
   response requires an exact range and a stable strong ETag. If the origin replaces a resource, ignores
@@ -93,8 +93,8 @@ or `~/.config/sutge-render/settings.conf`. Pass `--config FILE` before
   `hw:` device.
 - A single ALSA writer plays the current track. A separate bounded decode
   queue can preload the next finite track once the current one is ready.
-  Live streams and repeated URIs are opened in sequence. When the format matches and the next
-  track is ready, the writer keeps the same device stream. Position derives
+  Live streams and repeated URIs are opened in sequence. When the format matches
+  and the next track is ready, the writer keeps the same device stream. Position derives
   from frames submitted minus ALSA's queued hardware delay.
 - Native tests exercise interrupted HTTP transfers, PCM sample equality,
   DSDIFF and DoP packing, and byte continuity through ALSA's file sink.
