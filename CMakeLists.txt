@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(SutgeRender VERSION 0.1.0 LANGUAGES CXX)
+set(SUTGE_RENDER_VERSION "${PROJECT_VERSION}-preview.1")
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -24,6 +25,7 @@ add_library(sutge_upnp STATIC src/upnp.cpp src/upnp_services.cpp)
 target_link_libraries(sutge_upnp PUBLIC sutge_audio PRIVATE PkgConfig::UPNP Threads::Threads)
 
 add_executable(sutge-play src/main.cpp src/web.cpp src/panel.cpp)
+target_compile_definitions(sutge-play PRIVATE SUTGE_RENDER_VERSION="${SUTGE_RENDER_VERSION}")
 target_link_libraries(sutge-play PRIVATE sutge_upnp PkgConfig::AUDIO PkgConfig::WEB Threads::Threads)
 install(TARGETS sutge-play RUNTIME DESTINATION bin)
 
@@ -57,6 +59,8 @@ if(BUILD_TESTING)
     target_link_libraries(web_test PRIVATE sutge_audio PkgConfig::CURL Threads::Threads)
     add_test(NAME web_settings COMMAND web_test $<TARGET_FILE:sutge-play>
              $<TARGET_FILE_DIR:asound_module_ctl_sutge_test>)
+    add_test(NAME version COMMAND sutge-play --version)
+    set_tests_properties(version PROPERTIES PASS_REGULAR_EXPRESSION "Sutge-Render ${SUTGE_RENDER_VERSION}")
     set_tests_properties(web_settings PROPERTIES TIMEOUT 15)
     add_executable(renderer_test tests/renderer.cpp)
     target_include_directories(renderer_test PRIVATE src)

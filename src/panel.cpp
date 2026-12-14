@@ -148,39 +148,48 @@ void mixer_panel(std::ostringstream& html, const Settings& settings, std::string
 }
 
 constexpr std::string_view page = R"SUTGE(<!doctype html>
-<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<html lang="es" data-skin="sutge"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Sutge-Render · Ajustes</title>
 <style>
-:root{color-scheme:dark;--base:#101614;--panel:#19221e;--line:#35443b;--text:#f1f5ee;--sub:#bac9bd;--action:#c5f18e;--ink:#17210f}
+:root{color-scheme:dark;--base:#080809;--panel:#151517;--control:#1c1c1e;--line:#303034;--edge:#454549;--text:#ededf0;--sub:#b6b4b1;--amber:#ffb255}
 *{box-sizing:border-box}
-body{margin:0;background:var(--base);color:var(--text);font:16px/1.5 system-ui,sans-serif}
-main{width:min(1056px,100%);margin:auto;padding:40px 24px 64px}
-.brand{display:flex;align-items:center;gap:12px;color:var(--text);font-weight:750}
-.mark{width:24px;height:24px;display:grid;place-items:center;background:var(--action);color:var(--ink);border-radius:7px;font-size:15px}
-h1{font-size:clamp(34px,6vw,52px);line-height:1.04;letter-spacing:-.05em;margin:28px 0 8px}h2{font-size:19px;margin:0 0 5px}
+body{min-height:100vh;margin:0;color:var(--text);font:15px/1.5 Arial,sans-serif;background:repeating-linear-gradient(0deg,#ffffff04 0 1px,transparent 1px 3px),radial-gradient(ellipse at 50% 12%,#202023,var(--base) 58%);background-attachment:fixed}
+main{width:min(1080px,100%);margin:auto;padding:24px 24px 56px}
+.masthead{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px 24px;padding-bottom:15px;border-bottom:1px solid var(--edge)}
+.brand{display:inline-flex;align-items:baseline;color:#fff;font-size:clamp(23px,5vw,32px);font-weight:800;line-height:1;letter-spacing:-.045em;white-space:nowrap}
+.brand-suffix{margin-left:9px;color:var(--amber);font-size:.53em;letter-spacing:.14em}
+.version{font:12px/1.45 ui-monospace,monospace;color:var(--sub);white-space:nowrap}
+h1{font-size:clamp(27px,5vw,38px);line-height:1.12;letter-spacing:-.035em;margin:24px 0 7px}
+h2{font-size:13px;font-weight:650;letter-spacing:.09em;text-transform:uppercase;margin:0 0 6px}
 p{margin:0 0 12px;color:var(--sub)}
-.layout{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:20px;margin-top:24px;align-items:start}
-section{min-width:0;background:var(--panel);padding:24px;border:1px solid var(--line);border-radius:17px}
-fieldset{border:0;border-top:1px solid var(--line);margin:18px 0 0;padding:16px 0 0;min-width:0}
-legend{font-weight:650;padding:0 8px 0 0;color:var(--text)}
+.layout{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:14px;margin-top:18px;align-items:start}
+section{min-width:0;background:linear-gradient(180deg,#1b1b1e,var(--panel) 64px);padding:20px;border:1px solid var(--edge);border-radius:6px;box-shadow:inset 0 1px #ffffff08}
+fieldset{border:0;border-top:1px solid var(--line);margin:17px 0 0;padding:12px 0 0;min-width:0}
+legend{font-size:12px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;padding:0 8px 0 0;color:var(--sub)}
 .grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 12px}
-label{display:block;font-weight:625;margin:11px 0 14px}
+label{display:block;font-weight:600;margin:11px 0 14px;color:var(--sub)}
 input,select,button{font:inherit}
-input,select{width:100%;margin-top:5px;min-height:44px;background:var(--base);border:1px solid #536359;border-radius:8px;color:var(--text);padding:8px 10px}
+input,select{width:100%;margin-top:5px;min-height:44px;background:var(--control);border:1px solid var(--edge);border-radius:4px;color:var(--text);padding:8px 10px}
+input[name=device],input[name=custom_device],input[type=number]{font-family:ui-monospace,monospace;font-variant-numeric:tabular-nums}
 .number{display:flex;align-items:baseline;gap:8px}.number>span{color:var(--sub);font-weight:400}.number input{min-width:0}
-button{border:1px solid transparent;border-radius:8px;background:var(--action);color:var(--ink);padding:10px 15px;min-height:44px;font-weight:700;cursor:pointer}
-button:hover{filter:brightness(.92)}button.secondary{background:transparent;color:var(--text);border-color:#637469}
-button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--action);outline-offset:3px}
-.message{background:#26372b;color:#e5f4e8;padding:11px 13px;border-radius:8px;overflow-wrap:anywhere;margin-top:12px}
-.error{background:#4b2824;color:#fff0eb}.muted{margin-top:-7px}
+button{border:1px solid var(--amber);border-radius:4px;background:var(--control);color:var(--amber);padding:10px 15px;min-height:44px;font-weight:700;cursor:pointer}
+button.secondary{color:var(--text);border-color:var(--edge)}
+button:hover,button.secondary:hover{background:#303034;border-color:var(--amber);color:var(--amber)}
+button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid var(--amber);outline-offset:3px}
+.message{background:#26221e;color:#f5d6ad;border:1px solid #61492d;padding:10px 12px;border-radius:4px;overflow-wrap:anywhere;margin-top:12px}
+.error{background:#2c1a1b;border-color:#824943;color:#ffe1de}.muted{margin-top:-7px}
 section form+form{margin-top:16px}
 .runtime{margin-top:18px}.runtime dl{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-bottom:0}
-.runtime dt{color:var(--sub);font-size:.875rem}.runtime dd{margin:0;overflow-wrap:anywhere}
-@media(max-width:720px){main{padding:24px 15px 44px}.layout{grid-template-columns:1fr;gap:14px}section{padding:18px}}
+.runtime dl>div{border:1px solid var(--line);border-radius:4px;background:#141416;padding:8px 10px}
+.runtime dt{color:var(--sub);font-size:.8125rem}.runtime dd{margin:0;overflow-wrap:anywhere;font-family:ui-monospace,monospace}
+@media(max-width:720px){main{padding:20px 14px 40px}.layout{grid-template-columns:1fr;gap:12px}section{padding:16px}input,select{font-size:16px}}
 @media(max-width:520px){.runtime dl{grid-template-columns:repeat(2,minmax(0,1fr))}}
 </style></head><body><main>
-<div class="brand"><span class="mark" aria-hidden="true">S</span>Sutge-Render</div>
-<h1>Ajustes del motor</h1><p>Salida ALSA, volumen y búfer de reproducción.</p>
+<header class="masthead">
+<div class="brand" aria-label="Sutge-Render">SUTGE<span class="brand-suffix" aria-hidden="true">RENDER</span></div>
+<span class="version">v)SUTGE" SUTGE_RENDER_VERSION R"SUTGE(</span>
+</header>
+<h1>Ajustes del motor</h1>
 )SUTGE";
 
 } // namespace

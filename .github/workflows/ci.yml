@@ -13,3 +13,25 @@ jobs:
       - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
       - run: cmake --build build --parallel 4
       - run: SUTGE_REQUIRE_UPNP_WIRE=1 ctest --test-dir build --output-on-failure
+      - name: Check preview version
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/v')
+        run: |
+          tag=${GITHUB_REF_NAME#release/}
+          test "$(build/sutge-play --version)" = "Sutge-Render ${tag#v}"
+  preview:
+    if: github.repository == 'tinker-net/Sutge-Render' && github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/v')
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Publish reviewed preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=${GITHUB_REF_NAME#release/}
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-preview\.[0-9]+$ ]]
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Sutge-Render ${tag#v}" --prerelease --latest=false \
+            --notes-file "docs/releases/${tag#v}.md"

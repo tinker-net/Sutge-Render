@@ -22,7 +22,8 @@ void usage() {
                  "       sutge-play [--config FILE] mixer [hw:CARD=...,DEV=0] [--control NAME INDEX]"
                  " list|get|set PERCENT|mute|unmute\n"
                  "       sutge-play [--config FILE] web [--bind IPv4] [--port PORT]\n"
-                 "       sutge-play [--config FILE] renderer [--interface IFACE] [--bind IPv4] [--port PORT]\n";
+                 "       sutge-play [--config FILE] renderer [--interface IFACE] [--bind IPv4] [--port PORT]\n"
+                 "       sutge-play --version\n";
 }
 
 void print_control(const sutge::MixerElement& element) {
@@ -201,6 +202,10 @@ int main(int argc, char** argv) {
     if (args.empty() || std::string_view(args.front()) == "--help") {
         usage();
         return args.empty() ? 2 : 0;
+    }
+    if (args.size() == 1 && std::string_view(args.front()) == "--version") {
+        std::cout << "Sutge-Render " << SUTGE_RENDER_VERSION << '\n';
+        return 0;
     }
     try {
         const std::string_view command(args.front());
