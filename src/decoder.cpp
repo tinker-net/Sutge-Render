@@ -61,8 +61,8 @@ void check(int result, std::string_view action) {
 
 class Input {
 public:
-    Input(const std::string& uri, std::stop_token token)
-        : http_(uri, HttpStream::Mode::finite), stop_(token) {
+    Input(const std::string& uri, std::stop_token token, unsigned retries, unsigned stall_seconds)
+        : http_(uri, HttpStream::Mode::finite, 1024 * 1024, retries, stall_seconds), stop_(token) {
         avio_buffer_ = static_cast<unsigned char*>(av_malloc(32 * 1024));
         if (!avio_buffer_) throw std::bad_alloc();
         io_ = avio_alloc_context(avio_buffer_, 32 * 1024, 0, this, &Input::read, nullptr, nullptr);
@@ -247,11 +247,12 @@ void emit_pcm(const AVFrame& frame, Format format, std::int64_t duration, const 
 
 } // namespace
 
-void decode(const std::string& uri, bool allow_dsd, std::stop_token stop, const Submit& submit) {
+void decode(const std::string& uri, bool allow_dsd, std::stop_token stop, const Submit& submit,
+            unsigned retries, unsigned stall_seconds) {
     if (!uri.starts_with("http://") && !uri.starts_with("https://")) {
         throw std::invalid_argument("HTTP(S) audio URI required");
     }
-    Input reader(uri, stop);
+    Input reader(uri, stop, retries, stall_seconds);
     auto* input = reader.open();
     const auto index = av_find_best_stream(input, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
     reader.verify(index, "Selecting audio stream");

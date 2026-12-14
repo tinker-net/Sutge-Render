@@ -1,26 +1,27 @@
 #include "audio.hpp"
-#include "mixer.hpp"
+#include "settings.hpp"
+#include "web.hpp"
 
-#include <charconv>
 #include <csignal>
 #include <iomanip>
 #include <iostream>
 #include <pthread.h>
-#include <string_view>
 #include <thread>
 
 namespace {
 
-void usage() {
-    std::cerr << "Usage: sutge-play [--dsd native|dop] hw:CARD=...,DEV=0 URL [NEXT_URL]\n"
-                 "       sutge-play mixer hw:CARD=...,DEV=0 [--control NAME INDEX]"
-                 " list|get|set PERCENT|mute|unmute\n";
+using Args = std::span<char*>;
+using Path = std::optional<std::filesystem::path>;
+
+std::filesystem::path config_path(const Path& path) {
+    return path ? *path : sutge::default_settings_path();
 }
 
-bool unsigned_argument(std::string_view text, unsigned& parsed) {
-    const auto end = text.data() + text.size();
-    const auto result = std::from_chars(text.data(), end, parsed);
-    return result.ec == std::errc{} && result.ptr == end;
+void usage() {
+    std::cerr << "Usage: sutge-play [--config FILE] [--dsd native|dop|off] [hw:CARD=...,DEV=0] URL [NEXT_URL]\n"
+                 "       sutge-play [--config FILE] mixer [hw:CARD=...,DEV=0] [--control NAME INDEX]"
+                 " list|get|set PERCENT|mute|unmute\n"
+                 "       sutge-play [--config FILE] web [--bind IPv4] [--port PORT]\n";
 }
 
 void print_control(const sutge::MixerElement& element) {
@@ -34,43 +35,62 @@ void print_control(const sutge::MixerElement& element) {
     std::cout << '\n';
 }
 
-int mixer_command(int argc, char** argv) {
-    if (argc < 4) {
+int mixer_command(Args args, const Path& path) {
+    if (args.empty()) {
         usage();
         return 2;
     }
-    int index = 3;
+    std::string device;
     std::optional<sutge::MixerElementId> element;
-    if (std::string_view(argv[index]) == "--control") {
-        unsigned id = 0;
-        if (argc < 7 || !unsigned_argument(argv[index + 2], id)) {
+    if (std::string_view(args.front()).starts_with("hw:")) {
+        device = args.front();
+        args = args.subspan(1);
+    } else {
+        const auto settings = sutge::load_settings(config_path(path));
+        device = settings.audio.device;
+        element = settings.mixer;
+    }
+    if (!args.empty() && std::string_view(args.front()) == "--control") {
+        if (args.size() < 4) {
             usage();
             return 2;
         }
-        element = sutge::MixerElementId{argv[index + 1], id};
-        index += 3;
+        try {
+            element = sutge::MixerElementId{args[1], sutge::parse_unsigned(args[2], "control index")};
+        } catch (const std::invalid_argument&) {
+            usage();
+            return 2;
+        }
+        args = args.subspan(3);
     }
-    const std::string_view action = argv[index];
+    if (args.empty()) {
+        usage();
+        return 2;
+    }
+    const std::string_view action = args.front();
     unsigned percent = 0;
     if (action == "set") {
-        if (argc != index + 2 || !unsigned_argument(argv[index + 1], percent) || percent > 100) {
+        try {
+            if (args.size() != 2) throw std::invalid_argument("Invalid argument count");
+            percent = sutge::parse_unsigned(args[1], "volume");
+            if (percent > 100) throw std::invalid_argument("Invalid volume");
+        } catch (const std::invalid_argument&) {
             std::cerr << "Volume must be an integer between 0 and 100\n";
             return 2;
         }
-    } else if (argc != index + 1 || (action != "list" && action != "get" &&
-                                     action != "mute" && action != "unmute")) {
+    } else if (args.size() != 1 || (action != "list" && action != "get" &&
+                                    action != "mute" && action != "unmute")) {
         usage();
         return 2;
     }
 
-    sutge::HardwareMixer mixer(argv[2], element);
+    if (device.empty()) throw std::runtime_error("Select a device in the web panel or pass an ALSA hw: device");
+    sutge::HardwareMixer mixer(device, element);
     if (action == "list") {
         const auto controls = mixer.elements();
         if (controls.empty()) std::cout << "No adjustable hardware playback volume on this ALSA card\n";
         for (const auto& control : controls) print_control(control);
-        return 0;
-    }
-    if (action == "get") {
+    } else if (action == "get") {
         const auto state = mixer.state();
         print_control(state.element);
         std::cout << "Volume " << state.percent << "%";
@@ -87,75 +107,105 @@ int mixer_command(int argc, char** argv) {
     return 0;
 }
 
-} // namespace
-
-int main(int argc, char** argv) {
-    if (argc > 1 && std::string_view(argv[1]) == "mixer") {
-        try {
-            return mixer_command(argc, argv);
-        } catch (const std::exception& error) {
-            std::cerr << error.what() << '\n';
-            return 1;
-        }
-    }
-    int index = 1;
-    auto dsd = sutge::DsdOutput::disabled;
-    if (argc > 2 && std::string_view(argv[index]) == "--dsd") {
-        const std::string_view mode = argv[index + 1];
-        if (mode == "native") dsd = sutge::DsdOutput::native;
-        else if (mode == "dop") dsd = sutge::DsdOutput::dop;
-        else {
+int playback(Args args, const Path& path) {
+    std::optional<sutge::DsdOutput> dsd;
+    if (!args.empty() && std::string_view(args.front()) == "--dsd") {
+        if (args.size() < 3) {
             usage();
             return 2;
         }
-        index += 2;
+        try {
+            dsd = sutge::parse_dsd_mode(args[1]);
+        } catch (const std::invalid_argument&) {
+            usage();
+            return 2;
+        }
+        args = args.subspan(2);
     }
-    if (argc - index < 2 || argc - index > 3) {
+    sutge::AudioOptions options;
+    if (!args.empty() && std::string_view(args.front()).starts_with("hw:")) {
+        if (path) options = sutge::load_settings(*path).audio;
+        options.device = args.front();
+        args = args.subspan(1);
+    } else if (!args.empty()) {
+        const std::string_view url = args.front();
+        if (url.starts_with("http://") || url.starts_with("https://")) {
+            options = sutge::load_settings(config_path(path)).audio;
+            if (options.device.empty()) {
+                throw std::runtime_error("Select a device in the web panel or pass an ALSA hw: device");
+            }
+        } else {
+            usage();
+            return 2;
+        }
+    }
+    if (args.empty() || args.size() > 2) {
         usage();
         return 2;
     }
+    if (dsd) options.dsd = *dsd;
 
     sigset_t signals;
     sigemptyset(&signals);
     sigaddset(&signals, SIGINT);
     sigaddset(&signals, SIGTERM);
-    const auto mask_result = pthread_sigmask(SIG_BLOCK, &signals, nullptr);
-    if (mask_result != 0) {
-        std::cerr << "Could not configure signal handling\n";
+    if (pthread_sigmask(SIG_BLOCK, &signals, nullptr) != 0) {
+        throw std::runtime_error("Could not configure signal handling");
+    }
+    std::stop_source stop;
+    std::jthread monitor([&](std::stop_token done) {
+        while (!done.stop_requested()) {
+            const timespec interval{0, 100000000};
+            if (sigtimedwait(&signals, nullptr, &interval) > 0) {
+                stop.request_stop();
+                break;
+            }
+        }
+    });
+    sutge::AudioSession session(options);
+    if (args.size() == 2) session.set_next(args[1]);
+    std::string error;
+    std::uint64_t previous_track = 0;
+    std::int64_t previous_second = -1;
+    const auto report = [&](const sutge::AudioProgress& progress) {
+        const auto seconds = progress.elapsed_us / 1000000;
+        if (previous_track != progress.track || previous_second != seconds) {
+            std::cerr << "Track " << progress.track << ", " << seconds
+                      << " s, ALSA underruns " << progress.xruns << '\n';
+            previous_track = progress.track;
+            previous_second = seconds;
+        }
+    };
+    const auto result = session.play(args.front(), stop.get_token(), report, error);
+    if (result == sutge::AudioResult::error) {
+        std::cerr << error << '\n';
         return 1;
     }
+    return result == sutge::AudioResult::cancelled ? 130 : 0;
+}
 
-    try {
-        std::stop_source stop;
-        std::jthread monitor([&](std::stop_token done) {
-            while (!done.stop_requested()) {
-                const timespec interval{0, 100000000};
-                if (sigtimedwait(&signals, nullptr, &interval) > 0) {
-                    stop.request_stop();
-                    break;
-                }
-            }
-        });
-        sutge::AudioSession session({argv[index], dsd});
-        if (argc - index == 3) session.set_next(argv[index + 2]);
-        std::string error;
-        std::uint64_t previous_track = 0;
-        std::int64_t previous_second = -1;
-        const auto report = [&](const sutge::AudioProgress& progress) {
-            const auto seconds = progress.elapsed_us / 1000000;
-            if (previous_track != progress.track || previous_second != seconds) {
-                std::cerr << "Track " << progress.track << ", " << seconds
-                          << " s, ALSA underruns " << progress.xruns << '\n';
-                previous_track = progress.track;
-                previous_second = seconds;
-            }
-        };
-        const auto result = session.play(argv[index + 1], stop.get_token(), report, error);
-        if (result == sutge::AudioResult::error) {
-            std::cerr << error << '\n';
-            return 1;
+} // namespace
+
+int main(int argc, char** argv) {
+    auto args = Args(argv + 1, static_cast<std::size_t>(argc - 1));
+    Path path;
+    if (!args.empty() && std::string_view(args.front()) == "--config") {
+        if (args.size() < 3) {
+            usage();
+            return 2;
         }
-        return result == sutge::AudioResult::cancelled ? 130 : 0;
+        path = args[1];
+        args = args.subspan(2);
+    }
+    if (args.empty() || std::string_view(args.front()) == "--help") {
+        usage();
+        return args.empty() ? 2 : 0;
+    }
+    try {
+        const std::string_view command(args.front());
+        if (command == "web") return sutge::web::command(args.subspan(1), config_path(path));
+        if (command == "mixer") return mixer_command(args.subspan(1), path);
+        return playback(args, path);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

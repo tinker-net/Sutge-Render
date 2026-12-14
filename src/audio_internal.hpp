@@ -31,7 +31,8 @@ struct Block {
 };
 
 using Submit = std::function<void(Block)>;
-void decode(const std::string& uri, bool allow_dsd, std::stop_token stop, const Submit& submit);
+void decode(const std::string& uri, bool allow_dsd, std::stop_token stop, const Submit& submit,
+            unsigned retries = 5, unsigned stall_seconds = 10);
 
 enum class Packing {
     pcm16, pcm24_packed, pcm24_word, pcm32,
@@ -57,7 +58,7 @@ public:
     explicit AlsaOutput(std::string device);
     ~AlsaOutput();
 
-    void configure(Format source, DsdOutput dsd);
+    void configure(Format source, const AudioOptions& options);
     void write(std::span<const unsigned char> input, std::stop_token stop,
                const std::function<void()>& on_write);
     void drain(std::stop_token stop);

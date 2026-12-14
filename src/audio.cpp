@@ -20,10 +20,10 @@ struct Cancelled {};
 
 class DecodedTrack {
 public:
-    DecodedTrack(std::string uri, bool allow_dsd)
-        : uri_(std::move(uri)), worker_([this, allow_dsd](std::stop_token stop) {
+    DecodedTrack(std::string uri, const AudioOptions& options)
+        : uri_(std::move(uri)), worker_([this, options](std::stop_token stop) {
               try {
-                  audio::decode(uri_, allow_dsd, stop, [&](Block block) {
+                  audio::decode(uri_, options.dsd != DsdOutput::disabled, stop, [&](Block block) {
                       std::unique_lock lock(mutex_);
                       if (!changed_.wait(lock, stop, [&] { return queue_.size() < max_blocks; })) {
                           throw Cancelled{};
@@ -31,7 +31,7 @@ public:
                       if (stop.stop_requested()) throw Cancelled{};
                       queue_.push_back(std::move(block));
                       changed_.notify_all();
-                  });
+                  }, options.http_retries, options.http_stall_seconds);
               } catch (const Cancelled&) {
               } catch (...) {
                   failure_ = std::current_exception();
@@ -115,6 +115,20 @@ private:
 
 } // namespace
 
+void validate_audio_options(const AudioOptions& options) {
+    if (!options.device.starts_with("hw:") || options.device.size() == 3) {
+        throw std::invalid_argument("Selecciona un dispositivo ALSA hw:");
+    }
+    if (options.period_ms < 5 || options.period_ms > 200 ||
+        options.buffer_ms < 20 || options.buffer_ms > 2000 ||
+        options.buffer_ms < 2 * options.period_ms) {
+        throw std::invalid_argument("El búfer debe estar entre 20 y 2000 ms y contener al menos dos períodos de 5 a 200 ms");
+    }
+    if (options.http_stall_seconds < 1 || options.http_stall_seconds > 60 || options.http_retries > 10) {
+        throw std::invalid_argument("La espera HTTP debe estar entre 1 y 60 s y los reintentos entre 0 y 10");
+    }
+}
+
 struct AudioSession::Impl {
     AudioOptions options;
     std::mutex mutex;
@@ -122,13 +136,11 @@ struct AudioSession::Impl {
     bool running = false;
 
     explicit Impl(AudioOptions output) : options(std::move(output)) {
-        if (!options.device.starts_with("hw:") || options.device.size() == 3) {
-            throw std::invalid_argument("An explicit ALSA hw: device is required");
-        }
+        validate_audio_options(options);
     }
 
     std::shared_ptr<DecodedTrack> make_track(std::string uri) const {
-        return std::make_shared<DecodedTrack>(std::move(uri), options.dsd != DsdOutput::disabled);
+        return std::make_shared<DecodedTrack>(std::move(uri), options);
     }
 
     struct ReadyTrack {
@@ -184,7 +196,7 @@ struct AudioSession::Impl {
             const auto format = first->format;
             if (active_format != format) {
                 if (active_format) drain();
-                output.configure(format, options.dsd);
+                output.configure(format, options);
                 active_format = format;
                 timeline.reset();
             }

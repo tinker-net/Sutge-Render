@@ -14,7 +14,13 @@ enum class AudioResult { eof, cancelled, error };
 struct AudioOptions {
     std::string device;
     DsdOutput dsd = DsdOutput::disabled;
+    unsigned buffer_ms = 220;
+    unsigned period_ms = 20;
+    unsigned http_stall_seconds = 10;
+    unsigned http_retries = 5;
 };
+
+void validate_audio_options(const AudioOptions& options);
 
 struct AudioProgress {
     std::string uri;

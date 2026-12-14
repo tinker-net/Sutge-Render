@@ -13,7 +13,8 @@ void check(int result, std::string_view action) {
     if (result < 0) throw std::runtime_error(std::string(action) + ": " + snd_strerror(result));
 }
 
-int select_format(snd_pcm_t* pcm, snd_pcm_hw_params_t* params, OutputFormat format) {
+int select_format(snd_pcm_t* pcm, snd_pcm_hw_params_t* params, OutputFormat format,
+                  const AudioOptions& options) {
     int result = snd_pcm_hw_params_any(pcm, params);
     if (result < 0) return result;
     result = snd_pcm_hw_params_set_rate_resample(pcm, params, 0);
@@ -26,8 +27,8 @@ int select_format(snd_pcm_t* pcm, snd_pcm_hw_params_t* params, OutputFormat form
     if (result < 0) return result;
     result = snd_pcm_hw_params_set_rate(pcm, params, format.rate, 0);
     if (result < 0) return result;
-    unsigned buffer_us = 220000;
-    unsigned period_us = 20000;
+    unsigned buffer_us = options.buffer_ms * 1000;
+    unsigned period_us = options.period_ms * 1000;
     result = snd_pcm_hw_params_set_buffer_time_near(pcm, params, &buffer_us, nullptr);
     if (result < 0) return result;
     result = snd_pcm_hw_params_set_period_time_near(pcm, params, &period_us, nullptr);
@@ -46,12 +47,12 @@ AlsaOutput::~AlsaOutput() {
     }
 }
 
-void AlsaOutput::configure(Format source, DsdOutput dsd) {
+void AlsaOutput::configure(Format source, const AudioOptions& options) {
     if (pcm_) {
         snd_pcm_close(pcm_);
         pcm_ = nullptr;
     }
-    const auto formats = output_formats(source, dsd);
+    const auto formats = output_formats(source, options.dsd);
     if (formats.empty()) throw std::runtime_error("No exact output format is available for this track");
     check(snd_pcm_open(&pcm_, device_.c_str(), SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK),
           "Opening ALSA device");
@@ -59,7 +60,7 @@ void AlsaOutput::configure(Format source, DsdOutput dsd) {
     snd_pcm_hw_params_alloca(&params);
     int result = -EINVAL;
     for (const auto& candidate : formats) {
-        result = select_format(pcm_, params, candidate);
+        result = select_format(pcm_, params, candidate, options);
         if (result >= 0) {
             actual_ = candidate;
             break;
