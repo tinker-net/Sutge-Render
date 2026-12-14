@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -20,10 +21,10 @@ struct Cancelled {};
 
 class DecodedTrack {
 public:
-    DecodedTrack(std::string uri, const AudioOptions& options)
-        : uri_(std::move(uri)), worker_([this, options](std::stop_token stop) {
+    DecodedTrack(AudioSource source, const AudioOptions& options)
+        : source_(std::move(source)), worker_([this, options](std::stop_token stop) {
               try {
-                  audio::decode(uri_, options.dsd != DsdOutput::disabled, stop, [&](Block block) {
+                  audio::decode(source_, options.dsd != DsdOutput::disabled, stop, [&](Block block) {
                       std::unique_lock lock(mutex_);
                       if (!changed_.wait(lock, stop, [&] { return queue_.size() < max_blocks; })) {
                           throw Cancelled{};
@@ -43,7 +44,7 @@ public:
               changed_.notify_all();
           }) {}
 
-    const std::string& uri() const { return uri_; }
+    const AudioSource& source() const { return source_; }
     void cancel() { worker_.request_stop(); }
 
     std::optional<Block> pop(std::stop_token stop) {
@@ -62,7 +63,7 @@ public:
 
 private:
     static constexpr std::size_t max_blocks = 16;
-    std::string uri_;
+    AudioSource source_;
     std::mutex mutex_;
     std::condition_variable_any changed_;
     std::deque<Block> queue_;
@@ -73,6 +74,7 @@ private:
 
 struct Boundary {
     std::int64_t start;
+    std::int64_t start_us;
     AudioProgress progress;
 };
 
@@ -81,12 +83,13 @@ public:
     explicit Timeline(const std::function<void(const AudioProgress&)>& report) : report_(report) {}
 
     void add(std::int64_t start, AudioProgress progress) {
-        entries_.push_back({start, std::move(progress)});
+        entries_.push_back({start, progress.elapsed_us, std::move(progress)});
     }
 
     void reset() {
         entries_.clear();
         reported_frames_ = 0;
+        last_track_ = 0;
     }
 
     void update(std::int64_t rendered, unsigned rate, unsigned xruns, bool force = false) {
@@ -101,7 +104,7 @@ public:
             reported_frames_ = frames;
             last_track_ = current.progress.track;
             current.progress.xruns = xruns;
-            current.progress.elapsed_us = frames / rate * 1000000 + frames % rate * 1000000 / rate;
+            current.progress.elapsed_us = current.start_us + frames / rate * 1000000 + frames % rate * 1000000 / rate;
             if (report_) report_(current.progress);
         }
     }
@@ -142,8 +145,8 @@ struct AudioSession::Impl {
         validate_audio_options(options);
     }
 
-    std::shared_ptr<DecodedTrack> make_track(std::string uri) const {
-        return std::make_shared<DecodedTrack>(std::move(uri), options);
+    std::shared_ptr<DecodedTrack> make_track(AudioSource source) const {
+        return std::make_shared<DecodedTrack>(std::move(source), options);
     }
 
     struct ReadyTrack {
@@ -178,14 +181,15 @@ struct AudioSession::Impl {
         }
     }
 
-    void run(std::string uri, std::stop_token stop,
+    void run(AudioSource source, std::stop_token stop,
              const std::function<void(const AudioProgress&)>& report) {
         audio::AlsaOutput output(options.device);
         Timeline timeline(report);
         std::optional<Format> active_format;
-        auto track = make_track(std::move(uri));
+        auto track = make_track(std::move(source));
         auto first = track->pop(stop);
         std::uint64_t sequence = 0;
+        std::chrono::steady_clock::time_point next_report{};
 
         const auto on_write = [&] {
             std::unique_lock lock(pause_mutex);
@@ -195,7 +199,11 @@ struct AudioSession::Impl {
                 if (suspended && !stop.stop_requested()) output.unpause();
             }
             lock.unlock();
-            timeline.update(output.played(), output.rate(), output.xruns());
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= next_report && output.submitted() > 0) {
+                timeline.update(output.played(), output.rate(), output.xruns());
+                next_report = now + std::chrono::milliseconds(25);
+            }
         };
         const auto drain = [&] {
             on_write();
@@ -206,24 +214,58 @@ struct AudioSession::Impl {
 
         while (track && !stop.stop_requested()) {
             if (!first) throw std::runtime_error("No decoded audio frames");
-            const auto format = first->format;
+            auto format = first->format;
             if (active_format != format) {
                 if (active_format) drain();
                 output.configure(format, options);
                 active_format = format;
                 timeline.reset();
             }
+            next_report = {};
             timeline.add(output.submitted(),
-                         {track->uri(), ++sequence, 0, first->duration_us, output.xruns(), output.status()});
+                         {track->source().uri, ++sequence, first->start_us, first->duration_us,
+                          output.xruns(), output.status(), track->source().live,
+                          track->source().id, track->source().metadata});
 
-            const auto alignment = output.group() * format.frame_bytes();
             std::array<unsigned char, 8> partial{};
-            if (alignment == 0 || alignment > partial.size()) {
-                throw std::runtime_error("Unsupported device frame alignment");
-            }
             std::size_t carried = 0;
-            for (auto block = std::move(first); block; block = track->pop(stop)) {
+            const auto pop = [&] {
+                try {
+                    return track->pop(stop);
+                } catch (const Cancelled&) {
+                    throw;
+                } catch (...) {
+                    const auto failure = std::current_exception();
+                    // Finish the already valid tail even when transport or
+                    // decoding fails after the last block was submitted.
+                    try {
+                        drain();
+                    } catch (const Cancelled&) {
+                        throw;
+                    } catch (...) {
+                    }
+                    std::rethrow_exception(failure);
+                }
+            };
+            for (auto block = std::move(first); block; block = pop()) {
+                if (block->discontinuity) {
+                    if (carried || block->format != format) {
+                        drain();
+                        format = block->format;
+                        output.configure(format, options);
+                        active_format = format;
+                        timeline.reset();
+                        timeline.add(0, {track->source().uri, sequence, 0, -1,
+                                         output.xruns(), output.status(), true,
+                                         track->source().id, track->source().metadata});
+                    }
+                    carried = 0;
+                }
                 if (block->format != format) throw std::runtime_error("Audio format changed within track");
+                const auto alignment = output.group() * format.frame_bytes();
+                if (alignment == 0 || alignment > partial.size()) {
+                    throw std::runtime_error("Unsupported device frame alignment");
+                }
                 auto samples = std::span<const unsigned char>(block->samples);
                 if (carried) {
                     const auto fill = std::min(alignment - carried, samples.size());
@@ -251,6 +293,12 @@ struct AudioSession::Impl {
                 drain();
                 throw;
             }
+            if (!successor.track) {
+                // NextURI can arrive while the current hardware buffer drains.
+                drain();
+                active_format.reset();
+                successor = take_next(stop);
+            }
             track = std::move(successor.track);
             first = std::move(successor.first);
         }
@@ -263,7 +311,11 @@ AudioSession::AudioSession(AudioOptions options) : impl_(std::make_unique<Impl>(
 AudioSession::~AudioSession() = default;
 
 void AudioSession::set_next(std::string uri) {
-    auto successor = uri.empty() ? nullptr : impl_->make_track(std::move(uri));
+    set_next(AudioSource{std::move(uri)});
+}
+
+void AudioSession::set_next(AudioSource source) {
+    auto successor = source.uri.empty() ? nullptr : impl_->make_track(std::move(source));
     {
         std::lock_guard lock(impl_->mutex);
         std::swap(impl_->next, successor);
@@ -282,6 +334,12 @@ void AudioSession::set_paused(bool paused) {
 AudioResult AudioSession::play(std::string uri, std::stop_token stop,
                                const std::function<void(const AudioProgress&)>& progress,
                                std::string& error) {
+    return play(AudioSource{std::move(uri)}, stop, progress, error);
+}
+
+AudioResult AudioSession::play(AudioSource source, std::stop_token stop,
+                               const std::function<void(const AudioProgress&)>& progress,
+                               std::string& error) {
     {
         std::lock_guard lock(impl_->mutex);
         if (impl_->running) {
@@ -296,7 +354,7 @@ AudioResult AudioSession::play(std::string uri, std::stop_token stop,
     auto result = AudioResult::eof;
     try {
         if (stop.stop_requested()) throw Cancelled{};
-        impl_->run(std::move(uri), stop, progress);
+        impl_->run(std::move(source), stop, progress);
     } catch (const Cancelled&) {
         result = AudioResult::cancelled;
     } catch (const std::exception& e) {

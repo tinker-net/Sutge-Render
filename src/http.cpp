@@ -94,6 +94,10 @@ struct HttpStream::Impl {
                 stream.total = length;
                 stream.identity = strong_etag(etag) ? etag : "";
                 stream.resource_url = effective_url;
+                if (stream.mode == Mode::finite && length && !stream.identity.empty() && !effective_url.empty()) {
+                    std::lock_guard lock(stream.mutex);
+                    stream.published = Resource{*length, stream.identity, effective_url};
+                }
                 return true;
             }
             return status == 206 && range && stream.total &&
@@ -121,11 +125,24 @@ struct HttpStream::Impl {
     std::condition_variable_any changed;
     Status status = Status::running;
     std::string message;
+    std::optional<Resource> published;
     std::thread worker;
 
-    Impl(std::string url, Mode stream_mode, std::size_t capacity, unsigned attempts, long stall)
+    Impl(std::string url, Mode stream_mode, std::size_t capacity, unsigned attempts, long stall,
+         std::optional<RangeRequest> range)
         : uri(std::move(url)), mode(stream_mode), retries(attempts), stall_seconds(stall), buffer(capacity) {
         if (capacity == 0 || stall <= 0) throw std::invalid_argument("Invalid HTTP buffer or timeout");
+        if (range) {
+            if (mode != Mode::finite || !range->offset || range->offset >= range->resource.size ||
+                !strong_etag(range->resource.etag) || range->resource.effective_url.empty()) {
+                throw std::invalid_argument("Invalid verified HTTP range");
+            }
+            received = range->offset;
+            total = range->resource.size;
+            identity = range->resource.etag;
+            resource_url = range->resource.effective_url;
+            published = std::move(range->resource);
+        }
         static const auto init = curl_global_init(CURL_GLOBAL_DEFAULT);
         if (init != CURLE_OK) throw std::runtime_error("libcurl initialization failed");
         worker = std::thread([this] {
@@ -253,6 +270,7 @@ struct HttpStream::Impl {
 
     void run() {
         for (unsigned attempt = 0; !cancelled; ++attempt) {
+            const auto connected_at = std::chrono::steady_clock::now();
             std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), curl_easy_cleanup);
             if (!curl) throw std::runtime_error("Could not allocate HTTP transfer");
             std::array<char, CURL_ERROR_SIZE> detail{};
@@ -300,6 +318,12 @@ struct HttpStream::Impl {
                 return;
             }
 
+            // An established broadcast gets a fresh recovery budget after a
+            // later disconnect. Short failing responses still exhaust retries.
+            if (mode == Mode::live && received && retries > 0 &&
+                std::chrono::steady_clock::now() - connected_at >= std::chrono::seconds(30)) {
+                attempt = 0;
+            }
             const bool can_resume = mode == Mode::live || !received ||
                                     (total && received < *total && !identity.empty());
             if (attempt >= retries || !can_resume ||
@@ -327,8 +351,8 @@ struct HttpStream::Impl {
 };
 
 HttpStream::HttpStream(std::string uri, Mode mode, std::size_t capacity,
-                       unsigned retries, long stall_seconds)
-    : impl_(std::make_unique<Impl>(std::move(uri), mode, capacity, retries, stall_seconds)) {}
+                       unsigned retries, long stall_seconds, std::optional<RangeRequest> range)
+    : impl_(std::make_unique<Impl>(std::move(uri), mode, capacity, retries, stall_seconds, std::move(range))) {}
 
 HttpStream::~HttpStream() = default;
 
@@ -337,6 +361,11 @@ void HttpStream::cancel() { impl_->cancel(); }
 std::string HttpStream::error() const {
     std::lock_guard lock(impl_->mutex);
     return impl_->message;
+}
+
+std::optional<HttpStream::Resource> HttpStream::resource() const {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->published;
 }
 
 HttpStream::Read HttpStream::read(std::size_t max, std::stop_token stop) {

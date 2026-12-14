@@ -76,6 +76,8 @@ void controls(const std::filesystem::path& directory) {
     fault(402, [&] { call("SetPlayMode", {{"Unrelated", "NORMAL"}}); });
     fault(712, [&] { call("SetPlayMode", {{"NewPlayMode", "SHUFFLE"}}); });
     call("SetPlayMode", {{"NewPlayMode", "NORMAL"}});
+    check(value(dispatch(renderer, Service::rendering, "ListPresets", {{"InstanceID", "0"}}),
+                "CurrentPresetNameList") == "FactoryDefaults");
     check(description(settings.name, "uuid:example").find("Sala &amp; DAC") != std::string::npos);
 
     check(value(dispatch(renderer, Service::connection, "GetProtocolInfo", {}), "Sink").find("audio/wav") != std::string::npos);
@@ -85,13 +87,24 @@ void controls(const std::filesystem::path& directory) {
                                {{"InstanceID", "0"}, {"Channel", "Master"}, {"DesiredVolume", "30"}}); });
 
     const auto fixture = wave();
-    HttpServer http([&](int client, const std::string&) { HttpServer::ok(client, fixture); });
+    HttpServer http([&](int client, const std::string& request) {
+        if (request.starts_with("GET /pending.wav ")) std::this_thread::sleep_for(250ms);
+        HttpServer::ok(client, fixture);
+    });
     const auto uri = http.base() + "/test.wav";
     call("SetAVTransportURI", {{"CurrentURI", uri}, {"CurrentURIMetaData", "<title>A &amp; B</title>"}});
     check(event(renderer, Service::transport).find("A &amp;amp;amp; B") != std::string::npos);
     call("SetNextAVTransportURI", {{"NextURI", http.base() + "/next.wav"}, {"NextURIMetaData", "queued"}});
     check(value(call("GetMediaInfo"), "NextURIMetaData") == "queued");
+    call("Next");
+    check(value(call("GetMediaInfo"), "CurrentURIMetaData") == "queued");
+    call("Previous");
+    check(value(call("GetMediaInfo"), "CurrentURI") == uri);
     call("SetNextAVTransportURI", {{"NextURI", ""}, {"NextURIMetaData", ""}});
+    fault(710, [&] { call("Seek", {{"Unit", "TRACK_NR"}, {"Target", "1"}}); });
+    fault(711, [&] { call("Seek", {{"Unit", "REL_TIME"}, {"Target", "00:00:60"}}); });
+    call("Seek", {{"Unit", "REL_TIME"}, {"Target", "00:00:00.125"}});
+    check(value(call("GetPositionInfo"), "RelTime") == "00:00:00.125");
     call("Play", {{"Speed", "1"}});
     for (unsigned i = 0; i < 100 && renderer.status().state != State::stopped &&
          renderer.status().state != State::failed; ++i) std::this_thread::sleep_for(15ms);
@@ -101,11 +114,22 @@ void controls(const std::filesystem::path& directory) {
     check(status.progress.output.rate == 48000 && status.progress.output.format == "S16_LE");
     check(status.progress.output.buffer_frames >= status.progress.output.period_frames);
     check(status.progress.elapsed_us == 250000);
-    check(std::filesystem::file_size(capture) == fixture.size() - 44);
+    check(std::filesystem::file_size(capture) == (fixture.size() - 44) / 2);
     call("Stop");
     call("Stop");
+    call("SetAVTransportURI", {{"CurrentURI", http.base() + "/pending.wav"}, {"CurrentURIMetaData", "old"}});
+    call("Play", {{"Speed", "1"}});
+    call("Stop");
+    call("SetNextAVTransportURI", {{"NextURI", ""}, {"NextURIMetaData", ""}});
     call("SetAVTransportURI", {{"CurrentURI", ""}, {"CurrentURIMetaData", ""}});
     check(value(call("GetTransportInfo"), "CurrentTransportState") == "NO_MEDIA_PRESENT");
+    call("SetAVTransportURI", {{"CurrentURI", uri}, {"CurrentURIMetaData", "replacement"}});
+    call("Play", {{"Speed", "1"}});
+    for (unsigned i = 0; i < 100 && renderer.status().state != State::stopped &&
+         renderer.status().state != State::failed; ++i) std::this_thread::sleep_for(15ms);
+    const auto replacement = renderer.status();
+    check(replacement.state == State::stopped && replacement.current.uri == uri &&
+          replacement.current.metadata == "replacement" && replacement.progress.elapsed_us == 250000);
 }
 
 std::string request(const std::string& url, const std::string& soap = {}, const std::string& action = {}) {
@@ -228,6 +252,7 @@ void wire(const std::filesystem::path& directory) {
         av + "#SetAVTransportURI");
     check(set.find("SetAVTransportURIResponse") != std::string::npos);
     await_event("STOPPED");
+    check(UpnpRenewSubscription(client, &timeout, sid) == UPNP_E_SUCCESS);
     check(UpnpUnSubscribe(client, sid) == UPNP_E_SUCCESS);
     check(UpnpUnRegisterClient(client) == UPNP_E_SUCCESS);
 }

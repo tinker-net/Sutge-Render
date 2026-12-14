@@ -28,10 +28,14 @@ struct Block {
     Format format;
     std::int64_t duration_us;
     std::vector<unsigned char> samples;
+    std::int64_t start_us = 0;
+    bool discontinuity = false;
 };
 
 using Submit = std::function<void(Block)>;
 void decode(const std::string& uri, bool allow_dsd, std::stop_token stop, const Submit& submit,
+            unsigned retries = 5, unsigned stall_seconds = 10);
+void decode(const AudioSource& source, bool allow_dsd, std::stop_token stop, const Submit& submit,
             unsigned retries = 5, unsigned stall_seconds = 10);
 
 enum class Packing {

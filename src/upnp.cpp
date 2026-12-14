@@ -159,15 +159,20 @@ struct Device::Impl {
 
     void notify(std::stop_token stop) {
         std::array<std::string, 3> previous;
+        std::chrono::steady_clock::time_point next_capabilities{};
         while (!stop.stop_requested()) {
             {
                 std::unique_lock lock(events);
                 wake.wait_for(lock, stop, std::chrono::milliseconds(400), [] { return false; });
             }
             if (stop.stop_requested()) return;
+            const auto time = std::chrono::steady_clock::now();
+            const bool check_capabilities = time >= next_capabilities;
+            if (check_capabilities) next_capabilities = time + std::chrono::seconds(1);
             for (std::size_t i = 0; i < std::size(services); ++i) {
                 try {
                     const auto service = services[i];
+                    if (service != Service::transport && !check_capabilities) continue;
                     auto xml = event(renderer, service);
                     if (xml == previous[i]) continue;
                     const auto dom = parse(xml);

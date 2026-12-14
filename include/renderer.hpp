@@ -11,6 +11,8 @@ namespace sutge {
 struct Media {
     std::string uri;
     std::string metadata;
+    bool live = false;
+    std::uint64_t id = 0;
 };
 
 struct RendererStatus {
@@ -19,7 +21,10 @@ struct RendererStatus {
     Media next;
     AudioProgress progress;
     std::string error;
+    bool has_previous = false;
 };
+
+enum class SeekResult { accepted, no_track, unsupported, out_of_range };
 
 class Renderer {
 public:
@@ -33,9 +38,12 @@ public:
     void queue(Media media);
     bool play();
     bool pause();
+    SeekResult seek(std::int64_t target_us);
+    bool skip(bool backwards);
     void stop();
     RendererStatus status() const;
     Settings settings() const;
+    Settings control_settings() const;
 
 private:
     struct Impl;

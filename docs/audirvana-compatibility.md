@@ -1,48 +1,37 @@
-# Audirvana interoperability contract
+# Audirvāna interoperability audit
 
-Status: interoperability requirements and acceptance plan. `sutge-play renderer`
-starts the web settings panel and UPnP device. SSDP discovery, SOAP control and
-the renderer state machine have automated tests. Arbitrary seek and the actual
-Audirvāna session on a target Raspberry Pi and DAC remain release gates.
+The audit compares the renderer against [Audirvāna's device guidance][audirvana],
+the [UPnP AV architecture][architecture], [AVTransport][avt] and
+[RenderingControl][rc], and the two public reports of [transport resets][reset]
+and [controller errors][errors]. The public reports describe observed behavior.
+They do not define additional requirements for all Audirvāna versions.
 
-Sources:
-- https://help.audirvana.com/en/support/solutions/articles/202000059923-how-to-troubleshoot-upnp-connection-
-- https://audirvana.freshdesk.com/en/support/solutions/articles/202000059411-how-can-i-connect-my-device-to-audirv%C4%81na-
-- https://openconnectivity.org/developer/specifications/upnp-resources/upnp/mediaserver1-and-mediarenderer1/
-- https://community.audirvana.com/t/some-reports-and-discussion-about-audirvana-errors-this-thread-is-about-upnp-errors/47386?page=5
-- https://community.audirvana.com/t/upnp-session-lifecycle/47507
+| Area | Sutge-Render behavior | Remaining validation |
+| --- | --- | --- |
+| Discovery | IPv4 SSDP through libupnp, device description, three service descriptions, stable UDN and GENA initial/change events. | SSDP on the target Pi's network, including Wi-Fi, restart and discovery after a network interruption. |
+| PCM | Advertises WAV. The engine reads integer WAV and passes exact PCM samples to ALSA. It does not advertise headerless RAW PCM. | Playback of Audirvāna's WAV output across the E30 II rates used in practice. |
+| DSD | Advertises DFF when native DSD or DoP is explicitly selected. Interleaved DSDIFF is packed directly for ALSA. The selected mode must negotiate with the DAC. | Real DSD64 and DoP playback and level behavior on the E30 II, including format transitions. |
+| Transport | Normal play mode, current/next URI, position, Play, idempotent Stop, hardware Pause, Next/Previous when a corresponding URI is known, and time seek for finite resources. Empty URIs clear their respective resources. | Pause/resume, seek, track replacement and the final track with Audirvāna as the real control point. |
+| Time seek | PCM WAV seeks use an exact HTTP range with a strong ETag and matching effective URL when available. Sequential fallback discards complete source frames from the beginning with bounded memory. DSD seeks align to a complete output word. | Startup latency for seeks on Audirvāna resources without a validator. |
+| Gapless and EOS | One ALSA stream across ready tracks with the same format, separate prefetch, audible track boundaries, and valid queued samples drained before a terminal error. Queue replacements keep a separate identity even when their URI is the same. | Sample continuity and clock stability with an actual gapless album and the E30 II. |
+| HTTP recovery | Bounded buffer, cancellable transfers and bounded backoff. Interrupted finite responses continue only on an exact Range response for the same strong ETag and effective URL. Invalidated or unverified resources fail visibly. | Real Audirvāna resource headers and behavior after a server stall, expired URI or premature stream closure. |
+| Radio | Reconnects explicit UPnP `audioBroadcast` items without appending a new header to the old decoder. PCM in a reconnected segment is opened afresh. | Whether the Audirvāna radio URI and metadata always identify a broadcast. Unknown-length resources without that classification are played as one transfer. |
+| Mixer | Exact ALSA playback control. Volume, mute and dB use hardware capabilities. A missing hardware scale generates an explicit UPnP error. The mixer stays associated with the playing DAC until the output changes. | Hardware dB range, mute and Audirvāna volume UI on the E30 II. |
+| Resource use | Bounded current and next HTTP/decode queues, no software resampling or gain, and throttled ALSA position reads. | CPU, RSS, underruns, open descriptors and worker counts on a Pi 5 and Zero 2 W during a multi-hour soak. |
 
-## Discovery and control
-- MediaRenderer:1 with AVTransport:1, RenderingControl:1, ConnectionManager:1; stable UDN; SSDP alive/byebye and M-SEARCH, reachable descriptions and SCPDs.
-- SOAP argument validation, InstanceID 0, correct service-specific faults; no invented successful responses.
-- GENA initial event, renew/unsubscribe, sequence numbers and LastChange escaping; consistent state snapshots; network callbacks outside audio locks.
-- AVTransport: SetAVTransportURI, SetNextAVTransportURI, GetMediaInfo, GetTransportInfo, GetPositionInfo, GetCurrentTransportActions, GetTransportSettings, GetDeviceCapabilities, SetPlayMode NORMAL, Play, Stop, Pause, Seek; Next/Previous only where meaningful.
-- Empty next URI clears pending preload. Empty current URI cancels current and next resources and resets to NO_MEDIA_PRESENT. Stop idempotent including after EOS; stale worker callbacks cannot change newer sessions.
-- RenderingControl: Get/SetVolume, Get/SetMute, GetVolumeDB, SetVolumeDB and GetVolumeDBRange only where accurate hardware support exists; fixed-volume mode must be truthful. dB units 1/256 dB, not percentages. Never digitally scale native DSD.
-- ConnectionManager: GetProtocolInfo, GetCurrentConnectionIDs, GetCurrentConnectionInfo; advertise supported sink formats only.
+An empty URI and a clean final-track EOS are normal transitions. A decoder
+error, an HTTP source error and an Audirvāna Remote WebSocket failure are
+separate events. A renderer cannot restore an origin's expired resource or
+repair the Remote control channel.
 
-## Audio
-- Audirvana requires WAV advertisement by default; implement and validate audio/wav and audio/x-wav, RIFF chunk parsing, PCM 16/24/32 and extensible headers; reject unsupported formats rather than convert silently.
-- DFF advertisement http-get:*:audio/dff:* only after parser, ALSA native packing, channel order, bit order and DAC playback tests pass. DoP independently validated. No implicit resampling or software volume.
-- ALSA hw device exact format/rate negotiation, correct 24-bit packing, partial writes and xrun recovery; hardware volume optional.
-- Position based on rendered frames and queued hardware delay, not downloaded bytes. Unknown live duration represented consistently.
+The repository tests cover protocol exchange, WAV/DSDIFF samples, range
+verification, time seek, broadcast discontinuities, hardware mixer behavior
+with a virtual control, and a captured ALSA output. Those tests are separate
+from an actual Audirvāna session and do not establish device certification.
 
-## HTTP and lifecycle
-- Separate current and next resource lifetime; bounded independent prefetch; test concurrent and sequential HTTP sessions against actual Audirvana.
-- Accept valid finite and live WAV including unknown length where supported. Verify declared lengths, distinguish premature EOF, clean EOF and cancelled generation.
-- Never append restarted finite file. Resume only if range response is 206, Content-Range offset matches and strong resource identity is verified; otherwise fail explicitly. Seek separate from recovery.
-- Live reconnection must reset decoder on discontinuity. Audirvana upstream resource destruction cannot be repaired by renderer alone.
-- Gapless same-format tracks: preserve ALSA stream, no inserted/dropped samples, update URI/metadata/position at audible boundary; clear consumed next URI. Format changes require safe reconfiguration.
-- HTTP response errors, SOAP faults and Remote WebSocket errors are separate domains; do not infer common cause.
-
-## Release gates (all pending)
-1. SSDP discovery and restart on Pi Ethernet and Wi-Fi.
-2. SOAP action matrix in empty, stopped, playing, paused, recovering and EOS states; malformed inputs and concurrent Stop/SetURI.
-3. Event subscription, expiry, renewal, initial snapshot and ordering.
-4. PCM byte/sample comparison at 44.1/48/88.2/96/176.4/192 kHz and supported higher rates; 16/24/32 bit.
-5. Native DSD64 and DoP hardware tests on D10s and E30 II Lite; I2S PCM on Boss DAC; no unsupported DSD advertisement.
-6. Seek near beginning/middle/end, rapid track changes, pause/resume, single-track and last-track EOS, clear next URI, gapless album sample continuity.
-7. HTTP stall 5/10/30 s, disconnect, 404/401/429/503, mismatched Range, expired resource, bounded cancellation and retry.
-8. Audirvana Studio real-device debug info, logs and packet capture; 72h soak, radio and local/Qobuz playback where available; record actual version and settings.
-9. Record CPU, RSS, underruns, open descriptors and worker counts on Pi 5 and Zero 2 W.
-10. No claim of Audirvana compatibility until real client tests pass. Remote error recovery is not guaranteed by renderer.
+[audirvana]: https://help.audirvana.com/en/support/solutions/articles/202000059923-how-to-troubleshoot-upnp-connection-
+[architecture]: https://openconnectivity.org/wp-content/uploads/2015/11/UPnP-av-AVArchitecture-v1-20020622.pdf
+[avt]: https://openconnectivity.org/wp-content/uploads/2015/11/UPnP-av-AVTransport-Service.pdf
+[rc]: https://upnp.org/specs/av/UPnP-av-RenderingControl-v3-Service.pdf
+[reset]: https://community.audirvana.com/t/upnp-session-lifecycle/47507
+[errors]: https://community.audirvana.com/t/some-reports-and-discussion-about-audirvana-errors/47386

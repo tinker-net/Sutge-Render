@@ -2,10 +2,14 @@ name: CI
 on: [push, pull_request]
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev libasound2-dev libavformat-dev libavcodec-dev libavutil-dev libmicrohttpd-dev libupnp-dev pkg-config
-      - run: cmake -S . -B build
-      - run: cmake --build build
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build --parallel 4
       - run: SUTGE_REQUIRE_UPNP_WIRE=1 ctest --test-dir build --output-on-failure

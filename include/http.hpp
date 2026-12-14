@@ -2,7 +2,9 @@
 
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <stop_token>
 #include <string>
 #include <vector>
@@ -20,8 +22,21 @@ public:
         Status status = Status::running;
     };
 
+    struct Resource {
+        std::uint64_t size;
+        std::string etag;
+        std::string effective_url;
+        bool operator==(const Resource&) const = default;
+    };
+
+    struct RangeRequest {
+        Resource resource;
+        std::uint64_t offset;
+    };
+
     explicit HttpStream(std::string uri, Mode mode, std::size_t capacity = 1024 * 1024,
-                        unsigned retries = 5, long stall_seconds = 10);
+                        unsigned retries = 5, long stall_seconds = 10,
+                        std::optional<RangeRequest> range = std::nullopt);
     ~HttpStream();
 
     HttpStream(const HttpStream&) = delete;
@@ -30,6 +45,7 @@ public:
     void cancel();
     Read read(std::size_t max, std::stop_token stop = {});
     std::string error() const;
+    std::optional<Resource> resource() const;
 
 private:
     struct Impl;

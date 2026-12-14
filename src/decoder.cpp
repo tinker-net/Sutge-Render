@@ -10,8 +10,11 @@ extern "C" {
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <ranges>
 #include <stdexcept>
 #include <utility>
@@ -59,17 +62,62 @@ void check(int result, std::string_view action) {
     throw std::runtime_error(std::string(action) + ": " + detail);
 }
 
+// On live reconnect the first read of the new response can also carry its
+// header. Save it for the new demuxer rather than appending it to the old one.
+struct Stream {
+    std::string uri;
+    unsigned retries;
+    unsigned stall_seconds;
+    std::unique_ptr<HttpStream> http;
+    std::vector<unsigned char> pending;
+    std::size_t offset = 0;
+
+    Stream(const AudioSource& source, unsigned retries, unsigned stall_seconds)
+        : uri(source.uri), retries(retries), stall_seconds(stall_seconds),
+          http(std::make_unique<HttpStream>(source.uri,
+               source.live ? HttpStream::Mode::live : HttpStream::Mode::finite,
+               1024 * 1024, retries, stall_seconds)) {}
+
+    HttpStream::Read read(std::size_t bytes, std::stop_token stop) {
+        if (offset == pending.size()) return http->read(bytes, stop);
+        const auto count = std::min(bytes, pending.size() - offset);
+        HttpStream::Read result;
+        result.bytes.assign(pending.begin() + offset, pending.begin() + offset + count);
+        offset += count;
+        return result;
+    }
+
+    void hold(std::vector<unsigned char> bytes) {
+        pending = std::move(bytes);
+        offset = 0;
+    }
+
+    void seek(HttpStream::Resource resource, std::uint64_t offset, std::stop_token stop) {
+        auto candidate = std::make_unique<HttpStream>(uri, HttpStream::Mode::finite, 1024 * 1024,
+            retries, stall_seconds, HttpStream::RangeRequest{std::move(resource), offset});
+        auto first = candidate->read(1, stop);
+        if (first.bytes.empty() || first.status == HttpStream::Status::failed) {
+            throw std::runtime_error("Server refused a verified audio seek");
+        }
+        http.swap(candidate);
+        hold(std::move(first.bytes));
+    }
+};
+
+struct RangeSeekFailed {};
+
 class Input {
 public:
-    Input(const std::string& uri, std::stop_token token, unsigned retries, unsigned stall_seconds)
-        : http_(uri, HttpStream::Mode::finite, 1024 * 1024, retries, stall_seconds), stop_(token) {
+    Input(Stream& stream, std::stop_token token)
+        : stream_(stream), stop_(token) {
         avio_buffer_ = static_cast<unsigned char*>(av_malloc(32 * 1024));
         if (!avio_buffer_) throw std::bad_alloc();
-        io_ = avio_alloc_context(avio_buffer_, 32 * 1024, 0, this, &Input::read, nullptr, nullptr);
+        io_ = avio_alloc_context(avio_buffer_, 32 * 1024, 0, this, &Input::read, nullptr, &Input::seek);
         if (!io_) {
             av_free(avio_buffer_);
             throw std::bad_alloc();
         }
+        io_->seekable = 0;
     }
 
     ~Input() {
@@ -89,7 +137,8 @@ public:
         in_->probesize = 256 * 1024;
         in_->max_analyze_duration = 1000000;
         in_->interrupt_callback = {[](void* context) {
-            return static_cast<int>(static_cast<Input*>(context)->stop_.stop_requested());
+            const auto& input = *static_cast<Input*>(context);
+            return static_cast<int>(input.stop_.stop_requested() || input.seek_failed_);
         }, this};
         const auto opened = avformat_open_input(&in_, nullptr, nullptr, nullptr);
         verify(opened, "Opening audio stream");
@@ -106,29 +155,82 @@ public:
             parameters.bits_per_coded_sample = 32;
             parameters.bits_per_raw_sample = 24;
         }
-        std::vector<unsigned char>().swap(prefix_);
+    }
+
+    std::optional<std::int64_t> wav_frames(unsigned alignment) const {
+        if (!alignment || prefix_.size() < 12 || std::memcmp(prefix_.data(), "RIFF", 4) ||
+            std::memcmp(prefix_.data() + 8, "WAVE", 4)) return {};
+        auto chunks = std::span(prefix_).subspan(12);
+        while (chunks.size() >= 8) {
+            const auto size = wav_le(chunks.subspan(4, 4));
+            if (std::memcmp(chunks.data(), "data", 4) == 0) {
+                if (!size || size >= 0x7fffffffu) return {}; // Common streaming placeholders.
+                if (size % alignment) throw std::runtime_error("Partial PCM frame in WAV data chunk");
+                return size / alignment;
+            }
+            const auto padded = std::uint64_t(size) + (size & 1);
+            if (padded > chunks.size() - 8) return {};
+            chunks = chunks.subspan(8 + padded);
+        }
+        return {};
     }
 
     void verify(int result, std::string_view action) const {
         if (result >= 0) return;
-        const auto network_error = http_.error();
+        const auto network_error = stream_.http->error();
         if (!network_error.empty()) throw std::runtime_error(network_error);
         check(result, action);
     }
 
     void finish() {
-        while (!stop_.stop_requested()) {
-            const auto part = http_.read(32 * 1024, stop_);
-            if (part.status == HttpStream::Status::failed) throw std::runtime_error(http_.error());
+        while (!boundary_ && !stop_.stop_requested()) {
+            const auto part = read_part(32 * 1024);
+            if (part.status == HttpStream::Status::failed) throw std::runtime_error(stream_.http->error());
             if (part.status != HttpStream::Status::running) break;
         }
     }
 
+    bool boundary() const { return boundary_; }
+
+    std::optional<HttpStream::Resource> resource() const { return stream_.http->resource(); }
+
+    void seek_pcm(int index, std::int64_t frame) {
+        io_->seekable = AVIO_SEEKABLE_NORMAL;
+        if (av_seek_frame(in_, index, frame, AVSEEK_FLAG_BACKWARD) < 0 || seek_failed_) throw RangeSeekFailed{};
+        io_->seekable = 0;
+    }
+
 private:
-    static int read(void* context, unsigned char* dst, int size) noexcept {
+    static std::int64_t seek(void* context, std::int64_t offset, int mode) noexcept {
         auto& self = *static_cast<Input*>(context);
         try {
-            const auto part = self.http_.read(static_cast<std::size_t>(size), self.stop_);
+            auto resource = self.resource();
+            if (!resource || resource->size > static_cast<std::uint64_t>(INT64_MAX)) return AVERROR(ENOSYS);
+            if (mode == AVSEEK_SIZE) return static_cast<std::int64_t>(resource->size);
+            if (self.seek_failed_ || !self.io_->seekable || (mode & ~AVSEEK_FORCE) != SEEK_SET ||
+                offset <= 0 || static_cast<std::uint64_t>(offset) >= resource->size) return AVERROR(ENOSYS);
+            self.stream_.seek(std::move(*resource), offset, self.stop_);
+            return offset;
+        } catch (...) {
+            self.seek_failed_ = true;
+            return AVERROR(EIO);
+        }
+    }
+
+    HttpStream::Read read_part(std::size_t bytes) {
+        if (boundary_) return {{}, false, HttpStream::Status::eof};
+        auto part = stream_.read(bytes, stop_);
+        if (!part.discontinuity) return part;
+        stream_.hold(std::move(part.bytes));
+        boundary_ = true;
+        return {{}, false, HttpStream::Status::eof};
+    }
+
+    static int read(void* context, unsigned char* dst, int size) noexcept {
+        auto& self = *static_cast<Input*>(context);
+        if (self.seek_failed_) return AVERROR(EIO);
+        try {
+            const auto part = self.read_part(static_cast<std::size_t>(size));
             if (!part.bytes.empty()) {
                 constexpr std::size_t max_prefix = 256 * 1024;
                 if (self.capture_header_ && self.prefix_.size() < max_prefix) {
@@ -150,10 +252,12 @@ private:
         return AVERROR(EIO);
     }
 
-    HttpStream http_;
+    Stream& stream_;
     std::stop_token stop_;
     std::vector<unsigned char> prefix_;
     bool capture_header_ = true;
+    bool boundary_ = false;
+    bool seek_failed_ = false;
     unsigned char* avio_buffer_ = nullptr;
     AVIOContext* io_ = nullptr;
     AVFormatContext* in_ = nullptr;
@@ -192,10 +296,10 @@ std::int64_t duration_us(const AVStream& stream, const AVFormatContext& input) {
     return input.duration == AV_NOPTS_VALUE ? -1 : input.duration;
 }
 
-void emit_dsd(const AVPacket& packet, Format format, std::int64_t duration, const Submit& submit) {
+void emit_dsd(const AVPacket& packet, Format format, std::int64_t duration, std::size_t skip, const Submit& submit) {
     if (packet.size % format.channels) throw std::runtime_error("Partial DSD frame");
     constexpr unsigned max_frames = 4096;
-    auto bytes = std::span(packet.data, static_cast<std::size_t>(packet.size));
+    auto bytes = std::span(packet.data, static_cast<std::size_t>(packet.size)).subspan(skip * format.frame_bytes());
     while (!bytes.empty()) {
         const auto part = bytes.first(std::min(bytes.size(), std::size_t(max_frames * format.frame_bytes())));
         submit({format, duration, {part.begin(), part.end()}});
@@ -214,7 +318,7 @@ std::uint32_t sample(const unsigned char* bytes, AVSampleFormat packed) {
     return value;
 }
 
-void emit_pcm(const AVFrame& frame, Format format, std::int64_t duration, const Submit& submit) {
+void emit_pcm(const AVFrame& frame, Format format, std::int64_t duration, int skip, const Submit& submit) {
     const auto frame_format = static_cast<AVSampleFormat>(frame.format);
     const auto packed = av_get_packed_sample_fmt(frame_format);
     if ((packed != AV_SAMPLE_FMT_S16 && packed != AV_SAMPLE_FMT_S32) ||
@@ -227,9 +331,17 @@ void emit_pcm(const AVFrame& frame, Format format, std::int64_t duration, const 
     constexpr int max_frames = 4096;
     const auto planar = av_sample_fmt_is_planar(frame_format);
     const auto bytes = av_get_bytes_per_sample(packed);
-    for (int first = 0; first < frame.nb_samples; first += max_frames) {
+    for (int first = skip; first < frame.nb_samples; first += max_frames) {
         const auto count = std::min(max_frames, frame.nb_samples - first);
         Block block{format, duration, {}};
+        if constexpr (std::endian::native == std::endian::little) {
+            if (!planar && packed == AV_SAMPLE_FMT_S32) {
+                const auto* begin = frame.extended_data[0] + first * format.frame_bytes();
+                block.samples.assign(begin, begin + count * format.frame_bytes());
+                submit(std::move(block));
+                continue;
+            }
+        }
         block.samples.reserve(count * format.frame_bytes());
         for (int i = first; i < first + count; ++i) {
             for (unsigned channel = 0; channel < format.channels; ++channel) {
@@ -245,23 +357,19 @@ void emit_pcm(const AVFrame& frame, Format format, std::int64_t duration, const 
     }
 }
 
-} // namespace
-
-void decode(const std::string& uri, bool allow_dsd, std::stop_token stop, const Submit& submit,
-            unsigned retries, unsigned stall_seconds) {
-    if (!uri.starts_with("http://") && !uri.starts_with("https://")) {
-        throw std::invalid_argument("HTTP(S) audio URI required");
-    }
-    Input reader(uri, stop, retries, stall_seconds);
+void decode_segment(Input& reader, const AudioSource& source, bool allow_dsd, std::stop_token stop,
+                    const Submit& submit, bool reconnected, bool fast_seek,
+                    std::optional<HttpStream::Resource>& identity) {
     auto* input = reader.open();
     const auto index = av_find_best_stream(input, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
     reader.verify(index, "Selecting audio stream");
+    if (identity && reader.resource() != identity) throw std::runtime_error("Audio resource changed during seek");
     const auto& stream = *input->streams[index];
     auto& parameters = *stream.codecpar;
     reader.normalize_pcm_parameters(parameters);
     const auto codec_id = parameters.codec_id;
     const bool dsd = dsd_codec(codec_id);
-    if (dsd && (!allow_dsd || codec_id != AV_CODEC_ID_DSD_MSBF)) {
+    if (dsd && (!allow_dsd || source.live || codec_id != AV_CODEC_ID_DSD_MSBF)) {
         throw std::runtime_error("DSD output disabled or unsupported DSD layout; expected interleaved DSDIFF");
     }
     if (!dsd && !pcm_codec(codec_id) && codec_id != AV_CODEC_ID_FLAC && codec_id != AV_CODEC_ID_ALAC) {
@@ -279,7 +387,37 @@ void decode(const std::string& uri, bool allow_dsd, std::stop_token stop, const 
     const Format format{dsd ? Encoding::dsd : Encoding::pcm, static_cast<unsigned>(parameters.sample_rate),
                         static_cast<unsigned>(parameters.ch_layout.nb_channels),
                         dsd ? 1u : static_cast<unsigned>(bits)};
-    const auto duration = duration_us(stream, *input);
+    auto expected = pcm_codec(codec_id) && parameters.block_align > 0
+        ? reader.wav_frames(static_cast<unsigned>(parameters.block_align)) : std::nullopt;
+    if (!expected && stream.duration != AV_NOPTS_VALUE &&
+        (pcm_codec(codec_id) || codec_id == AV_CODEC_ID_FLAC || dsd)) {
+        expected = av_rescale_q(stream.duration, stream.time_base, AVRational{1, static_cast<int>(format.rate)});
+    }
+    const auto duration = source.live ? -1 : expected ?
+        av_rescale(*expected, 1000000, format.rate) : duration_us(stream, *input);
+    auto skip_frames = av_rescale_rnd(source.start_us, format.rate, 1000000, AV_ROUND_DOWN);
+    if (skip_frames < 0 || (expected && !source.live && skip_frames && skip_frames >= *expected)) {
+        throw std::runtime_error("Seek target is outside the track");
+    }
+    if (dsd) skip_frames -= skip_frames % 4;
+    const auto start_us = av_rescale(skip_frames, 1000000, format.rate);
+    std::int64_t frames = 0;
+    if (fast_seek && skip_frames && expected && pcm_codec(codec_id) &&
+        std::string_view(input->iformat->name) == "wav" && stream.time_base.num == 1 &&
+        stream.time_base.den == static_cast<int>(format.rate)) {
+        identity = reader.resource();
+        if (identity) {
+            reader.seek_pcm(index, skip_frames);
+            frames = std::exchange(skip_frames, 0);
+        }
+    }
+    bool emitted = false;
+    const auto deliver = [&](Block block) {
+        block.start_us = start_us;
+        block.discontinuity = reconnected && !emitted;
+        emitted = true;
+        submit(std::move(block));
+    };
     std::unique_ptr<AVPacket, FreePacket> packet(av_packet_alloc());
     if (!packet) throw std::bad_alloc();
     std::unique_ptr<AVCodecContext, FreeCodec> codec;
@@ -295,13 +433,14 @@ void decode(const std::string& uri, bool allow_dsd, std::stop_token stop, const 
         check(avcodec_open2(codec.get(), decoder, nullptr), "Opening PCM decoder");
     }
 
-    std::int64_t frames = 0;
     const auto receive = [&] {
         while (!stop.stop_requested()) {
             const auto result = avcodec_receive_frame(codec.get(), frame.get());
             if (result == AVERROR(EAGAIN) || result == AVERROR_EOF) return;
             check(result, "Decoding PCM");
-            emit_pcm(*frame, format, duration, submit);
+            const auto skip = std::min<std::int64_t>(skip_frames, frame->nb_samples);
+            skip_frames -= skip;
+            emit_pcm(*frame, format, duration, static_cast<int>(skip), deliver);
             frames += frame->nb_samples;
             av_frame_unref(frame.get());
         }
@@ -312,10 +451,25 @@ void decode(const std::string& uri, bool allow_dsd, std::stop_token stop, const 
         if (result == AVERROR_EOF) break;
         reader.verify(result, "Reading audio packet");
         if (packet->stream_index == index) {
-            if (packet->flags & AV_PKT_FLAG_CORRUPT) throw std::runtime_error("Corrupt or truncated audio packet");
+            if (packet->flags & AV_PKT_FLAG_CORRUPT) {
+                if (!source.live || !reader.boundary()) throw std::runtime_error("Corrupt or truncated audio packet");
+                if (!pcm_codec(codec_id) || parameters.block_align <= 0) break;
+                const int aligned = packet->size - packet->size % parameters.block_align;
+                if (!aligned) break;
+                av_shrink_packet(packet.get(), aligned);
+            }
             if (dsd) {
-                emit_dsd(*packet, format, duration, submit);
-                frames += packet->size / format.channels;
+                const auto samples = packet->size / format.channels;
+                const auto skip = std::min<std::int64_t>(skip_frames, samples);
+                skip_frames -= skip;
+                emit_dsd(*packet, format, duration, skip, deliver);
+                frames += samples;
+            } else if (skip_frames && pcm_codec(codec_id) && parameters.block_align > 0 &&
+                       packet->size % parameters.block_align == 0 &&
+                       skip_frames >= packet->size / parameters.block_align) {
+                const auto samples = packet->size / parameters.block_align;
+                skip_frames -= samples;
+                frames += samples;
             } else {
                 check(avcodec_send_packet(codec.get(), packet.get()), "Submitting PCM packet");
                 receive();
@@ -330,13 +484,55 @@ void decode(const std::string& uri, bool allow_dsd, std::stop_token stop, const 
     }
     reader.finish();
     if (stop.stop_requested()) return;
-    if (frames == 0) throw std::runtime_error("Audio stream contains no frames");
-    if (stream.duration != AV_NOPTS_VALUE &&
-        (pcm_codec(codec_id) || codec_id == AV_CODEC_ID_FLAC || dsd)) {
-        const auto expected = av_rescale_q(stream.duration, stream.time_base,
-                                          AVRational{1, static_cast<int>(format.rate)});
-        if (frames != expected) throw std::runtime_error("Audio length differs from the declared frame count");
+    if (source.live && reader.boundary()) return;
+    if (!emitted) throw std::runtime_error(source.start_us ? "Seek target is outside the track"
+                                                           : "Audio stream contains no frames");
+    if (expected && !source.live && frames != *expected) {
+        throw std::runtime_error("Audio length differs from the declared frame count");
     }
+}
+
+} // namespace
+
+void decode(const AudioSource& source, bool allow_dsd, std::stop_token stop, const Submit& submit,
+            unsigned retries, unsigned stall_seconds) {
+    if (!source.uri.starts_with("http://") && !source.uri.starts_with("https://")) {
+        throw std::invalid_argument("HTTP(S) audio URI required");
+    }
+    if (source.start_us < 0 || (source.live && source.start_us)) throw std::invalid_argument("Invalid seek target");
+    auto stream = std::make_unique<Stream>(source, retries, stall_seconds);
+    bool reconnected = false;
+    bool fast_seek = true;
+    std::optional<HttpStream::Resource> identity;
+    while (!stop.stop_requested()) {
+        {
+            Input reader(*stream, stop);
+            try {
+                decode_segment(reader, source, allow_dsd, stop, submit, reconnected, fast_seek, identity);
+            } catch (const RangeSeekFailed&) {
+                fast_seek = false;
+            } catch (const std::exception&) {
+                if (!source.live || !reader.boundary()) throw;
+            }
+            if (fast_seek) {
+                if (!source.live || !reader.boundary()) return;
+                reconnected = true;
+                continue;
+            }
+        }
+        if (stop.stop_requested()) return;
+        // A server can advertise an immutable resource and still ignore Range.
+        // Retry the seek sequentially against that same validated identity.
+        Stream sequential(source, retries, stall_seconds);
+        Input reader(sequential, stop);
+        decode_segment(reader, source, allow_dsd, stop, submit, reconnected, false, identity);
+        return;
+    }
+}
+
+void decode(const std::string& uri, bool allow_dsd, std::stop_token stop, const Submit& submit,
+            unsigned retries, unsigned stall_seconds) {
+    decode(AudioSource{uri}, allow_dsd, stop, submit, retries, stall_seconds);
 }
 
 } // namespace sutge::audio

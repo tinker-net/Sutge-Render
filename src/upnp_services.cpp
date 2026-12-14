@@ -2,10 +2,13 @@
 
 #include "av_control.hpp"
 
+#include <ixml.h>
+
 #include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <iomanip>
+#include <memory>
 #include <map>
 #include <optional>
 #include <sstream>
@@ -22,6 +25,9 @@ const Action transport[] = {
     {"SetNextAVTransportURI", {instance, {"NextURI", "NextAVTransportURI"}, {"NextURIMetaData", "NextAVTransportURIMetaData"}}, {}},
     {"Play", {instance, {"Speed", "TransportPlaySpeed"}}, {}},
     {"Pause", {instance}, {}},
+    {"Seek", {instance, {"Unit", "A_ARG_TYPE_SeekMode"}, {"Target", "A_ARG_TYPE_SeekTarget"}}, {}},
+    {"Next", {instance}, {}},
+    {"Previous", {instance}, {}},
     {"Stop", {instance}, {}},
     {"GetTransportInfo", {instance}, {{"CurrentTransportState", "TransportState"},
         {"CurrentTransportStatus", "TransportStatus"}, {"CurrentSpeed", "TransportPlaySpeed"}}},
@@ -40,6 +46,8 @@ const Action transport[] = {
 };
 
 const Action rendering[] = {
+    {"ListPresets", {instance}, {{"CurrentPresetNameList", "PresetNameList"}}},
+    {"SelectPreset", {instance, {"PresetName", "A_ARG_TYPE_PresetName"}}, {}},
     {"GetVolume", {instance, channel}, {{"CurrentVolume", "Volume"}}},
     {"SetVolume", {instance, channel, {"DesiredVolume", "Volume"}}, {}},
     {"GetVolumeDB", {instance, channel}, {{"CurrentVolume", "VolumeDB"}}},
@@ -89,6 +97,7 @@ std::string constraints(std::string_view name) {
     if (name == channel.variable) return list({"Master"});
     if (name == "CurrentPlayMode") return list({"NORMAL"});
     if (name == "TransportPlaySpeed") return list({"1"});
+    if (name == "A_ARG_TYPE_SeekMode") return list({"REL_TIME", "ABS_TIME"});
     if (name == "TransportState") return list({"STOPPED", "PLAYING", "PAUSED_PLAYBACK", "TRANSITIONING", "NO_MEDIA_PRESENT"});
     if (name == "TransportStatus") return list({"OK", "ERROR_OCCURRED"});
     if (name == "A_ARG_TYPE_Direction") return list({"Input"});
@@ -109,20 +118,75 @@ int integer(const std::string& text) {
     return value;
 }
 
-std::string time_string(std::int64_t microseconds) {
+std::string time_string(std::int64_t microseconds, bool fraction = false) {
     if (microseconds < 0) return "NOT_IMPLEMENTED";
     const auto seconds = microseconds / 1000000;
     std::ostringstream result;
     result << std::setfill('0') << std::setw(2) << seconds / 3600 << ':' << std::setw(2) << seconds / 60 % 60
            << ':' << std::setw(2) << seconds % 60;
+    if (fraction) result << '.' << std::setw(3) << microseconds / 1000 % 1000;
     return result.str();
 }
 
+std::int64_t seek_time(std::string_view text) {
+    const auto first = text.find(':');
+    const auto second = first == text.npos ? text.npos : text.find(':', first + 1);
+    if (first == text.npos || second != first + 3 || text.size() < second + 3) {
+        throw Fault(711, "Illegal seek target");
+    }
+    const int hours = integer(std::string(text.substr(0, first)));
+    const int minutes = integer(std::string(text.substr(first + 1, 2)));
+    const int seconds = integer(std::string(text.substr(second + 1, 2)));
+    if (hours < 0 || hours > 999999 || minutes < 0 || minutes > 59 || seconds < 0 || seconds > 59) {
+        throw Fault(711, "Illegal seek target");
+    }
+    auto rest = text.substr(second + 3);
+    std::int64_t fraction = 0;
+    if (!rest.empty()) {
+        if (rest.front() != '.' || rest.size() == 1) throw Fault(711, "Illegal seek target");
+        rest.remove_prefix(1);
+        std::int64_t scale = 100000;
+        for (auto digit : rest) {
+            if (digit < '0' || digit > '9') throw Fault(711, "Illegal seek target");
+            fraction += (digit - '0') * scale;
+            scale /= 10;
+        }
+    }
+    return (std::int64_t(hours) * 3600 + minutes * 60 + seconds) * 1000000 + fraction;
+}
+
+bool live_metadata(const std::string& metadata) {
+    if (metadata.empty() || metadata.size() > 128 * 1024) return false;
+    std::unique_ptr<IXML_Document, decltype(&ixmlDocument_free)> document(
+        ixmlParseBuffer(metadata.c_str()), ixmlDocument_free);
+    if (!document) return false;
+    std::unique_ptr<IXML_NodeList, decltype(&ixmlNodeList_free)> entries(
+        ixmlDocument_getElementsByTagNameNS(document.get(), "urn:schemas-upnp-org:metadata-1-0/upnp/", "class"),
+        ixmlNodeList_free);
+    if (!entries) return false;
+    for (unsigned i = 0; i < ixmlNodeList_length(entries.get()); ++i) {
+        const auto* node = ixmlNode_getFirstChild(ixmlNodeList_item(entries.get(), i));
+        if (node) {
+            const auto* name = ixmlNode_getNodeValue(const_cast<IXML_Node*>(node));
+            const std::string_view category = name ? name : "";
+            if (category == "object.item.audioItem.audioBroadcast" ||
+                category.starts_with("object.item.audioItem.audioBroadcast.")) return true;
+        }
+    }
+    return false;
+}
+
 std::string available_actions(const RendererStatus& current) {
-    if (current.state == State::playing) return current.progress.output.can_pause ? "Stop,Pause" : "Stop";
-    if (current.state == State::buffering) return "Stop";
-    if (current.state == State::paused) return "Play,Stop";
-    return current.current.uri.empty() ? "" : "Play";
+    if (current.current.uri.empty()) return "";
+    std::string result;
+    if (current.state == State::playing) result = current.progress.output.can_pause ? "Stop,Pause" : "Stop";
+    else if (current.state == State::buffering) result = "Stop";
+    else if (current.state == State::paused) result = "Play,Stop";
+    else result = "Play";
+    if (!current.current.live) result += ",Seek";
+    if (!current.next.uri.empty()) result += ",Next";
+    if (current.has_previous) result += ",Previous";
+    return result;
 }
 
 std::string sink(Renderer& renderer) {
@@ -134,8 +198,11 @@ std::string sink(Renderer& renderer) {
 Values av_transport(Renderer& renderer, std::string_view action, const Values& input) {
     if (action == "SetAVTransportURI" || action == "SetNextAVTransportURI") {
         try {
-            if (action == "SetAVTransportURI") renderer.load({value(input, "CurrentURI"), value(input, "CurrentURIMetaData")});
-            else renderer.queue({value(input, "NextURI"), value(input, "NextURIMetaData")});
+            const bool current = action == "SetAVTransportURI";
+            const auto& meta = value(input, current ? "CurrentURIMetaData" : "NextURIMetaData");
+            Media media{value(input, current ? "CurrentURI" : "NextURI"), meta, live_metadata(meta)};
+            if (current) renderer.load(std::move(media));
+            else renderer.queue(std::move(media));
         } catch (const std::invalid_argument&) {
             throw Fault(714, "Illegal MIME-type or URI");
         }
@@ -154,13 +221,27 @@ Values av_transport(Renderer& renderer, std::string_view action, const Values& i
         if (!renderer.pause()) throw Fault(701, "Transition not available");
         return {};
     }
+    if (action == "Seek") {
+        const auto& unit = value(input, "Unit");
+        if (unit != "REL_TIME" && unit != "ABS_TIME") throw Fault(710, "Seek mode not supported");
+        switch (renderer.seek(seek_time(value(input, "Target")))) {
+        case SeekResult::accepted: return {};
+        case SeekResult::no_track: throw Fault(701, "Transition not available");
+        case SeekResult::unsupported: throw Fault(710, "Seek mode not supported for this resource");
+        case SeekResult::out_of_range: throw Fault(711, "Illegal seek target");
+        }
+    }
+    if (action == "Next" || action == "Previous") {
+        if (!renderer.skip(action == "Previous")) throw Fault(711, "Illegal seek target");
+        return {};
+    }
     if (action == "SetPlayMode") {
         if (set_play_mode(value(input, "NewPlayMode"))) throw Fault(712, "Play mode not supported");
         return {};
     }
     const auto state = renderer.status();
     const auto duration = time_string(state.progress.duration_us);
-    const auto position = time_string(state.progress.elapsed_us);
+    const auto position = time_string(state.progress.elapsed_us, true);
     const auto loaded = state.current.uri.empty() ? "0" : "1";
     if (action == "GetTransportInfo") return {{"CurrentTransportState", std::string(transport_state(state.state))},
         {"CurrentTransportStatus", std::string(transport_status(state.state))}, {"CurrentSpeed", "1"}};
@@ -191,8 +272,15 @@ std::string wire_db(long centidb) {
 }
 
 Values rendering_control(Renderer& renderer, std::string_view action, const Values& input) {
+    if (action == "ListPresets") return {{"CurrentPresetNameList", "FactoryDefaults"}};
+    if (action == "SelectPreset") {
+        if (value(input, "PresetName") != "FactoryDefaults") throw Fault(701, "Invalid preset name");
+        // The renderer owns no signal transform. An external DAC's gain and
+        // mute are user controls, and remain independent of renderer presets.
+        return {};
+    }
     if (value(input, "Channel") != "Master") throw Fault(402, "Invalid Args");
-    const auto settings = renderer.settings();
+    const auto settings = renderer.control_settings();
     const auto state = mixer_state(settings);
     if (action == "GetVolume") return {{"CurrentVolume", state ? std::to_string(state->percent) : "100"}};
     if (action == "GetMute") return {{"CurrentMute", state && state->muted.value_or(false) ? "1" : "0"}};
@@ -345,13 +433,19 @@ std::string event(Renderer& renderer, Service service) {
                  variable("CurrentTransportActions", available_actions(status)) +
                  variable("AVTransportURI", status.current.uri) + variable("AVTransportURIMetaData", status.current.metadata) +
                  variable("CurrentTrackURI", status.current.uri) + variable("CurrentTrackMetaData", status.current.metadata) +
+                 variable("CurrentPlayMode", "NORMAL") +
+                 variable("CurrentTrack", status.current.uri.empty() ? "0" : "1") +
+                 variable("NumberOfTracks", status.current.uri.empty() ? "0" : "1") +
                  variable("CurrentTrackDuration", time_string(status.progress.duration_us)) +
-                 variable("NextAVTransportURI", status.next.uri);
+                 variable("CurrentMediaDuration", time_string(status.progress.duration_us)) +
+                 variable("NextAVTransportURI", status.next.uri) +
+                 variable("NextAVTransportURIMetaData", status.next.metadata);
     } else {
-        const auto state = mixer_state(renderer.settings());
+        const auto state = mixer_state(renderer.control_settings());
         change = "<Event xmlns=\"urn:schemas-upnp-org:metadata-1-0/RCS/\"><InstanceID val=\"0\">" +
                  variable("Volume", state ? std::to_string(state->percent) : "100", true) +
-                 variable("Mute", state && state->muted.value_or(false) ? "1" : "0", true);
+                 variable("Mute", state && state->muted.value_or(false) ? "1" : "0", true) +
+                 variable("PresetNameList", "FactoryDefaults");
         if (state && state->centidb) change += variable("VolumeDB", wire_db(*state->centidb), true);
     }
     return start + property("LastChange", change + "</InstanceID></Event>") + end;

@@ -100,6 +100,9 @@ any trailing spaces in the name. Percentages map linearly to the card's volume
 steps. A hardware dB scale or mute switch is reported only when ALSA exposes
 it. A card with no adjustable playback volume can still play audio.
 
-The renderer supports Play, Stop, NextURI, pause on ALSA devices that support
-it, and hardware RenderingControl. Arbitrary seek and live-radio decoder
-reconnection are pending.
+The renderer supports Play, Stop, Next, Previous, pause on ALSA devices that
+support it, and absolute and relative time seek on finite resources. WAV seeks
+use a verified byte range when available and fall back to a sample-accurate
+sequential read. Explicit UPnP audio broadcasts reconnect with a fresh demuxer.
+See the [Audirvāna audit](docs/audirvana-compatibility.md) for the network,
+audio and hardware validation boundaries.

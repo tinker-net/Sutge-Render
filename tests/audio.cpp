@@ -2,6 +2,7 @@
 #include "server.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -154,6 +155,95 @@ void verify_dsd() {
     check(rejected);
 }
 
+void verify_seek() {
+    std::string pcm;
+    for (unsigned i = 0; i < 96000; ++i) word(pcm, i * 0x7ce941u, 4);
+    const auto fixture = wave(32, 48000, pcm);
+    constexpr std::size_t offset = 24000 * 8;
+    const auto expected = pcm.substr(offset);
+    const auto range_start = fixture.size() - pcm.size() + offset;
+    std::atomic<unsigned> valid{}, ignored{}, changes{};
+    HttpServer server([&](int client, const std::string& request) {
+        const auto send = [=](std::string_view text) { HttpServer::send_text(client, text); };
+        const bool range = request.find("Range: bytes=") != request.npos;
+        const bool ignore = request.starts_with("GET /ignore ");
+        const bool change = request.starts_with("GET /change ");
+        const bool weak = request.starts_with("GET /weak ");
+        if (range) {
+            const auto offset_matches = request.find("Range: bytes=" + std::to_string(range_start) + "-") != request.npos;
+            if (!offset_matches) std::cerr << "Expected range at " << range_start << " but received " << request;
+            check(offset_matches);
+            check(request.find("If-Range: \"original\"") != request.npos);
+            if (ignore) ++ignored;
+            else {
+                if (change) ++changes;
+                else ++valid;
+                send("HTTP/1.1 206 Partial Content\r\nContent-Length: " + std::to_string(expected.size()) +
+                     "\r\nContent-Range: bytes " + std::to_string(range_start) + "-" +
+                     std::to_string(fixture.size() - 1) + "/" + std::to_string(fixture.size()) +
+                     "\r\nETag: " + (change ? "\"different\"" : "\"original\"") + "\r\n\r\n");
+                send(expected);
+                return;
+            }
+        }
+        const auto tag = weak ? "W/\"original\"" : change && changes ? "\"different\"" : "\"original\"";
+        send("HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(fixture.size()) + "\r\nETag: " + tag +
+             "\r\n\r\n");
+        send(fixture);
+    });
+    for (const auto* path : {"/range", "/ignore", "/weak"}) {
+        Bytes decoded;
+        decode(AudioSource{server.base() + path, false, 500000}, false, {}, [&](Block block) {
+            check(block.start_us == 500000 && block.duration_us == 1000000);
+            decoded.insert(decoded.end(), block.samples.begin(), block.samples.end());
+        });
+        check(decoded == Bytes(expected.begin(), expected.end()));
+    }
+    check(valid == 1 && ignored == 1);
+    bool rejected = false;
+    try {
+        decode(AudioSource{server.base() + "/change", false, 500000}, false, {}, [](Block) { check(false); });
+    } catch (const std::runtime_error& error) {
+        rejected = std::string_view(error.what()).find("resource changed") != std::string_view::npos;
+    }
+    check(changes == 1 && rejected);
+}
+
+void verify_live() {
+    std::atomic<unsigned> requests{};
+    const auto first = wave(32, 48000, std::string(8192, 'A'));
+    const auto second = wave(32, 48000, std::string(8192, 'B'));
+    HttpServer server([&](int client, const std::string&) {
+        const auto count = ++requests;
+        if (count == 1) {
+            HttpServer::send_text(client, "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(first.size()) +
+                                         "\r\n\r\n");
+            HttpServer::send_text(client, std::string_view(first).substr(0, first.size() - 1));
+        } else if (count == 2) {
+            HttpServer::ok(client, second);
+        } else {
+            HttpServer::send_text(client, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+        }
+    });
+    std::string decoded;
+    unsigned discontinuities = 0;
+    bool terminal_failure = false;
+    try {
+        decode(AudioSource{server.base() + "/live", true}, false, {}, [&](Block block) {
+            check(block.duration_us == -1);
+            if (block.discontinuity) {
+                ++discontinuities;
+                check(decoded.size() == 8184);
+            }
+            decoded.append(block.samples.begin(), block.samples.end());
+        }, 4, 1);
+    } catch (const std::runtime_error& error) {
+        terminal_failure = std::string_view(error.what()).find("HTTP 404") != std::string_view::npos;
+    }
+    check(requests == 3 && discontinuities == 1 && terminal_failure);
+    check(decoded == std::string(8184, 'A') + std::string(8192, 'B'));
+}
+
 void verify_alsa_sequence() {
     char directory[] = "/tmp/sutge-audio-test-XXXXXX";
     check(mkdtemp(directory) != nullptr);
@@ -222,5 +312,7 @@ int main() {
     }
     verify_padded_wave();
     verify_dsd();
+    verify_seek();
+    verify_live();
     verify_alsa_sequence();
 }
