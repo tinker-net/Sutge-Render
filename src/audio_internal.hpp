@@ -65,10 +65,10 @@ public:
     void configure(Format source, const AudioOptions& options);
     void write(std::span<const unsigned char> input, std::stop_token stop,
                const std::function<void()>& on_write);
-    void drain(std::stop_token stop);
+    void drain(std::stop_token stop, const std::function<void()>& on_wait);
     bool pause();
     void unpause();
-    std::int64_t played() const;
+    std::int64_t played();
     std::int64_t submitted() const { return submitted_; }
     unsigned rate() const { return actual_.rate; }
     unsigned group() const { return actual_.group; }
@@ -81,6 +81,7 @@ private:
     Format source_;
     OutputFormat actual_{};
     std::int64_t submitted_ = 0;
+    std::int64_t played_ = 0;
     unsigned xruns_ = 0;
     AudioOutputStatus status_;
     bool marker_ = false;

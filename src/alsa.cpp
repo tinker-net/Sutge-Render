@@ -81,6 +81,7 @@ void AlsaOutput::configure(Format source, const AudioOptions& options) {
     check(snd_pcm_prepare(pcm_), "Preparing ALSA device");
     source_ = source;
     submitted_ = 0;
+    played_ = 0;
     marker_ = false;
 }
 
@@ -103,6 +104,7 @@ void AlsaOutput::write(std::span<const unsigned char> input, std::stop_token sto
             if (ready != -EPIPE && ready != -ESTRPIPE && ready != -EINTR) check(ready, "Waiting for ALSA");
         } else if (written == -EPIPE) {
             ++xruns_;
+            played_ = submitted_;
             check(snd_pcm_prepare(pcm_), "Recovering ALSA underrun");
         } else if (written == -ESTRPIPE) {
             int resumed;
@@ -131,17 +133,22 @@ bool AlsaOutput::pause() {
 
 void AlsaOutput::unpause() { check(snd_pcm_pause(pcm_, 0), "Resuming ALSA playback"); }
 
-std::int64_t AlsaOutput::played() const {
+std::int64_t AlsaOutput::played() {
     snd_pcm_sframes_t delay = 0;
-    if (snd_pcm_delay(pcm_, &delay) < 0) return 0;
-    return std::max<std::int64_t>(0, submitted_ - std::max<snd_pcm_sframes_t>(0, delay));
+    if (snd_pcm_delay(pcm_, &delay) >= 0) {
+        played_ = std::max(played_, submitted_ - std::max<snd_pcm_sframes_t>(0, delay));
+    } else if (snd_pcm_state(pcm_) == SND_PCM_STATE_XRUN) {
+        played_ = submitted_;
+    }
+    return played_;
 }
 
-void AlsaOutput::drain(std::stop_token stop) {
+void AlsaOutput::drain(std::stop_token stop, const std::function<void()>& on_wait) {
     while (!stop.stop_requested()) {
         const auto result = snd_pcm_drain(pcm_);
         if (result == 0) return;
         if (result != -EAGAIN && result != -EINTR) check(result, "Draining ALSA");
+        on_wait();
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 }

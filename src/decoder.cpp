@@ -603,7 +603,10 @@ void decode_segment(Input& reader, const AudioSource& source, std::stop_token st
         }
     };
 
-    while (!stop.stop_requested()) {
+    const auto wav_complete = [&] {
+        return !source.live && wav && wav->frames && frames == *wav->frames;
+    };
+    while (!stop.stop_requested() && !wav_complete()) {
         const auto result = av_read_frame(input, packet.get());
         if (result == AVERROR_EOF) break;
         reader.verify(result, "Reading audio packet");
@@ -647,7 +650,9 @@ void decode_segment(Input& reader, const AudioSource& source, std::stop_token st
     if (stop.stop_requested()) return;
     check(avcodec_send_packet(codec.get(), nullptr), "Flushing PCM decoder");
     receive();
-    reader.finish();
+    // The complete PCM data chunk marks the end of a finite WAV track. Do
+    // not wait for footer metadata or for the server to close the response.
+    if (!wav_complete()) reader.finish();
     if (stop.stop_requested()) return;
     if (source.live && reader.boundary()) return;
     if (!emitted) throw std::runtime_error(source.start_us ? "Seek target is outside the track"

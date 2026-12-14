@@ -1,6 +1,6 @@
 # Sutge-Render
 
-[Sutge-Render 0.2.0](https://github.com/tinker-net/Sutge-Render/releases/tag/v0.2.0) is the current release.
+[Sutge-Render 0.2.1](https://github.com/tinker-net/Sutge-Render/releases/tag/v0.2.1) is the current release.
 
 Sutge-Render is a native C++20 UPnP AV renderer for Linux and Raspberry Pi.
 `sutge-play renderer` runs the renderer and its configuration panel in one

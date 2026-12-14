@@ -250,6 +250,26 @@ void verify_streaming_dsd() {
     check(result == samples);
 }
 
+void verify_wav_open_connection() {
+    const std::string samples(192000, '\x17');
+    const auto fixture = wave(16, 48000, samples);
+    HttpServer server([&](int client, const std::string&) {
+        HttpServer::send_text(client, "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\n\r\n");
+        HttpServer::send_text(client, fixture);
+        pollfd socket{client, POLLIN, 0};
+        poll(&socket, 1, 4000);
+    });
+
+    std::string output;
+    bool marker = false;
+    decode(server.base() + "/music.wav", false, {}, [&](Block block) {
+        const auto format = output_formats(block.format, DsdOutput::disabled).front();
+        const auto packed = pack(block.samples, block.format, format, marker);
+        output.append(packed.begin(), packed.end());
+    }, 0, 1);
+    check(output == samples);
+}
+
 void verify_seek() {
     std::string pcm;
     for (unsigned i = 0; i < 96000; ++i) word(pcm, i * 0x7ce941u, 4);
@@ -367,11 +387,18 @@ void verify_alsa_sequence() {
     const auto native_dsd = dff("\x01\x81\x02\x82\x03\x83\x04\x84\x05\x85");
     std::atomic<bool> current_requested{false};
     std::atomic<bool> premature_request{false};
+    std::atomic<bool> position_reported{false};
+    std::atomic<bool> next_wait_timed_out{false};
     HttpServer server([&](int client, const std::string& request) {
         if (request.starts_with("GET /missing ")) {
             HttpServer::send_text(client, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
         } else if (request.starts_with("GET /second ")) {
             if (!current_requested) premature_request = true;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (!position_reported && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            if (!position_reported) next_wait_timed_out = true;
             HttpServer::ok(client, b);
         } else if (request.starts_with("GET /native ")) {
             HttpServer::ok(client, native_dsd);
@@ -388,11 +415,13 @@ void verify_alsa_sequence() {
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     const auto result = session.play(server.base() + "/first", {}, [&](const AudioProgress& progress) {
         if (tracks.empty() || tracks.back() != progress.track) tracks.push_back(progress.track);
+        if (progress.track == 1 && progress.elapsed_us >= 80000) position_reported = true;
         check(progress.xruns == 0);
     }, error);
     if (!error.empty()) std::cerr << error << '\n';
     check(result == AudioResult::eof);
     check(!premature_request);
+    check(!next_wait_timed_out);
     check((tracks == std::vector<std::uint64_t>{1, 2}));
 
     const auto read_capture = [&] {
@@ -427,6 +456,7 @@ int main() {
     verify_wav_length_compatibility();
     verify_dsd();
     verify_streaming_dsd();
+    verify_wav_open_connection();
     verify_seek();
     verify_live();
     verify_alsa_sequence();

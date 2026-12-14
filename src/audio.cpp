@@ -17,6 +17,8 @@ namespace {
 using audio::Block;
 using audio::Format;
 
+constexpr auto position_interval = std::chrono::milliseconds(25);
+
 struct Cancelled {};
 
 class DecodedTrack {
@@ -51,9 +53,19 @@ public:
     const AudioSource& source() const { return source_; }
     void cancel() { worker_.request_stop(); }
 
-    std::optional<Block> pop(std::stop_token stop) {
+    std::optional<Block> pop(std::stop_token stop, const std::function<void()>& while_waiting = {}) {
         std::unique_lock lock(mutex_);
-        changed_.wait(lock, stop, [&] { return done_ || !queue_.empty(); });
+        const auto ready = [&] { return done_ || !queue_.empty(); };
+        if (while_waiting) {
+            while (!stop.stop_requested() && !changed_.wait_for(lock, stop, position_interval, ready)) {
+                if (stop.stop_requested()) break;
+                lock.unlock();
+                while_waiting();
+                lock.lock();
+            }
+        } else {
+            changed_.wait(lock, stop, ready);
+        }
         if (stop.stop_requested()) throw Cancelled{};
         if (!queue_.empty()) {
             auto result = std::move(queue_.front());
@@ -164,7 +176,7 @@ struct AudioSession::Impl {
         std::optional<Block> first;
     };
 
-    ReadyTrack take_next(std::stop_token stop) {
+    ReadyTrack take_next(std::stop_token stop, const std::function<void()>& while_waiting) {
         for (;;) {
             std::shared_ptr<DecodedTrack> candidate;
             {
@@ -177,7 +189,7 @@ struct AudioSession::Impl {
             std::optional<Block> first;
             std::exception_ptr error;
             try {
-                first = candidate->pop(stop);
+                first = candidate->pop(stop, while_waiting);
             } catch (const Cancelled&) {
                 throw;
             } catch (...) {
@@ -204,7 +216,14 @@ struct AudioSession::Impl {
         std::uint64_t sequence = 0;
         std::chrono::steady_clock::time_point next_report{};
 
-        const auto on_write = [&] {
+        const auto report_position = [&] {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= next_report && output.submitted() > 0) {
+                timeline.update(output.played(), output.rate(), output.xruns());
+                next_report = now + position_interval;
+            }
+        };
+        const std::function<void()> pump_output = [&] {
             std::unique_lock lock(pause_mutex);
             if (paused && !stop.stop_requested()) {
                 const bool suspended = output.pause();
@@ -212,15 +231,11 @@ struct AudioSession::Impl {
                 if (suspended && !stop.stop_requested()) output.unpause();
             }
             lock.unlock();
-            const auto now = std::chrono::steady_clock::now();
-            if (now >= next_report && output.submitted() > 0) {
-                timeline.update(output.played(), output.rate(), output.xruns());
-                next_report = now + std::chrono::milliseconds(25);
-            }
+            report_position();
         };
         const auto drain = [&] {
-            on_write();
-            output.drain(stop);
+            pump_output();
+            output.drain(stop, report_position);
             if (stop.stop_requested()) throw Cancelled{};
             timeline.update(output.submitted(), output.rate(), output.xruns(), true);
         };
@@ -249,7 +264,7 @@ struct AudioSession::Impl {
             std::size_t carried = 0;
             const auto pop = [&] {
                 try {
-                    return track->pop(stop);
+                    return track->pop(stop, pump_output);
                 } catch (const Cancelled&) {
                     throw;
                 } catch (...) {
@@ -290,11 +305,11 @@ struct AudioSession::Impl {
                     std::copy_n(samples.begin(), fill, partial.begin() + carried);
                     carried += fill;
                     if (carried != alignment) continue;
-                    output.write(std::span(partial).first(alignment), stop, on_write);
+                    output.write(std::span(partial).first(alignment), stop, pump_output);
                     samples = samples.subspan(fill);
                 }
                 const auto aligned = samples.size() / alignment * alignment;
-                if (aligned) output.write(samples.first(aligned), stop, on_write);
+                if (aligned) output.write(samples.first(aligned), stop, pump_output);
                 const auto tail = samples.subspan(aligned);
                 std::copy(tail.begin(), tail.end(), partial.begin());
                 carried = tail.size();
@@ -311,11 +326,11 @@ struct AudioSession::Impl {
                                                size - carried) < 0) {
                     throw std::runtime_error("Could not complete the final DSD output word");
                 }
-                output.write(std::span(partial).first(size), stop, on_write);
+                output.write(std::span(partial).first(size), stop, pump_output);
             }
             ReadyTrack successor;
             try {
-                successor = take_next(stop);
+                successor = take_next(stop, pump_output);
             } catch (const Cancelled&) {
                 throw;
             } catch (...) {
@@ -327,7 +342,7 @@ struct AudioSession::Impl {
                 // NextURI can arrive while the current hardware buffer drains.
                 drain();
                 active_format.reset();
-                successor = take_next(stop);
+                successor = take_next(stop, {});
             }
             track = std::move(successor.track);
             first = std::move(successor.first);
