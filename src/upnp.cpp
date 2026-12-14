@@ -190,11 +190,11 @@ struct Device::Impl {
         }
     }
 
-    static int callback(Upnp_EventType type, const void* input, void* context) noexcept {
+    static int callback(Upnp_EventType type, void* input, void* context) noexcept {
         auto& self = *static_cast<Impl*>(context);
         if (!input) return 0;
         if (type == UPNP_CONTROL_ACTION_REQUEST) {
-            auto* action = const_cast<UpnpActionRequest*>(static_cast<const UpnpActionRequest*>(input));
+            auto* action = static_cast<UpnpActionRequest*>(input);
             try {
                 const auto service = identify(UpnpActionRequest_get_ServiceID_cstr(action));
                 const std::string name = UpnpActionRequest_get_ActionName_cstr(action);

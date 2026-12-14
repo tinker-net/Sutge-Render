@@ -236,7 +236,7 @@ void wire(const std::filesystem::path& directory) {
         std::vector<std::string> events;
     } notifications;
     UpnpClient_Handle client;
-    const auto callback = [](Upnp_EventType type, const void* input, void* context) -> int {
+    const auto callback = [](Upnp_EventType type, void* input, void* context) -> int {
         if (type != UPNP_EVENT_RECEIVED) return 0;
         auto& notifications = *static_cast<Notifications*>(context);
         const auto* event = static_cast<const UpnpEvent*>(input);

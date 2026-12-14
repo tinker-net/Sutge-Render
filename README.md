@@ -10,12 +10,15 @@ See the [Audirvāna interoperability audit](docs/audirvana-compatibility.md).
 ## Build on Raspberry Pi OS or DietPi
 
 ```bash
-sudo apt install build-essential cmake pkg-config libcurl4-openssl-dev libasound2-dev libavformat-dev libavcodec-dev libavutil-dev libmicrohttpd-dev libupnp-dev
+sudo apt install build-essential cmake pkg-config libcurl4-openssl-dev libasound2-dev libavformat-dev libavcodec-dev libavutil-dev libmicrohttpd-dev
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 sudo cmake --install build
 ```
+
+CMake downloads the pinned pupnp source archive on first configuration and
+verifies its checksum. Sutge-Render links it privately into the executable.
 
 For the E30II on the target Raspberry Pi, list the devices with `aplay -l`.
 Use the E30II's ALSA card ID (the name after `card N:`) and playback device
