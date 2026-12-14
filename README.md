@@ -14,10 +14,13 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-With a direct ALSA device and one or two HTTP(S) audio URLs:
+For the E30II on the target Raspberry Pi, list the devices with `aplay -l`.
+Use the E30II's ALSA card ID (the name after `card N:`) and playback device
+number in the `hw:` argument. Pass one or two HTTP(S) audio URLs.
 
 ```bash
-./build/sutge-play hw:CARD=D10s,DEV=0 "$FIRST_URL" "$SECOND_URL"
+aplay -l
+./build/sutge-play "hw:CARD=$ALSA_CARD_ID,DEV=$ALSA_DEVICE_NUMBER" "$FIRST_URL" "$SECOND_URL"
 ```
 
 DSDIFF output is opt-in. Use `--dsd native` or `--dsd dop` before the ALSA
