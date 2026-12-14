@@ -14,7 +14,7 @@ add_library(sutge_http STATIC src/http.cpp)
 target_include_directories(sutge_http PUBLIC include)
 target_link_libraries(sutge_http PRIVATE PkgConfig::CURL Threads::Threads)
 
-add_library(sutge_audio STATIC src/audio.cpp src/alsa.cpp src/decoder.cpp src/packing.cpp)
+add_library(sutge_audio STATIC src/audio.cpp src/alsa.cpp src/decoder.cpp src/mixer.cpp src/packing.cpp)
 target_include_directories(sutge_audio PUBLIC include)
 target_link_libraries(sutge_audio PRIVATE sutge_http PkgConfig::AUDIO Threads::Threads)
 
@@ -39,4 +39,13 @@ if(BUILD_TESTING)
     target_link_libraries(audio_test PRIVATE sutge_audio PkgConfig::AUDIO Threads::Threads)
     add_test(NAME audio_integrity COMMAND audio_test)
     set_tests_properties(audio_integrity PROPERTIES TIMEOUT 20)
+
+    add_library(asound_module_ctl_sutge_test MODULE tests/mixer_control.cpp)
+    target_compile_definitions(asound_module_ctl_sutge_test PRIVATE PIC)
+    target_link_libraries(asound_module_ctl_sutge_test PRIVATE PkgConfig::AUDIO)
+    add_executable(mixer_test tests/mixer.cpp)
+    target_link_libraries(mixer_test PRIVATE sutge_audio PkgConfig::AUDIO ${CMAKE_DL_LIBS})
+    add_test(NAME hardware_mixer
+             COMMAND mixer_test $<TARGET_FILE_DIR:asound_module_ctl_sutge_test> $<TARGET_FILE:sutge-play>)
+    set_tests_properties(hardware_mixer PROPERTIES TIMEOUT 10)
 endif()

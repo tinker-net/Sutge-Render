@@ -47,6 +47,26 @@ packed data. The engine applies neither resampling nor digital volume.
   Playback timing, hardware DSD and multi-hour stability still require
   measurement on the target Raspberry Pi and DAC.
 
+## Optional ALSA hardware mixer
+
+Use the same `hw:` selector as playback. Sutge-Render looks for controls on
+that ALSA card. Querying the mixer and starting playback leave its settings
+alone.
+
+```bash
+DAC="hw:CARD=$ALSA_CARD_ID,DEV=$ALSA_DEVICE_NUMBER"
+./build/sutge-play mixer "$DAC" list
+./build/sutge-play mixer "$DAC" get
+```
+
+With one playback volume control, `get`, `set PERCENT`, `mute` and `unmute`
+select it automatically. If there are several, put `--control "NAME" INDEX`
+before the action and use the exact name and index displayed by `list`. Preserve
+any trailing spaces in the name. Percentages map linearly to the card's volume
+steps. A hardware dB scale or mute switch is reported only when ALSA exposes
+it. A card with no adjustable playback volume can still play audio. The mixer
+commands are local to the Pi.
+
 The diagnostic plays finite resources sequentially. Pause, arbitrary seek,
-live-radio decoder reconnection, hardware mixer control and wire-level
-UPnP are outside this revision's interface.
+live-radio decoder reconnection and UPnP RenderingControl are outside this
+revision's interface.
