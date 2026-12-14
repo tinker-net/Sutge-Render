@@ -1,6 +1,6 @@
 # Sutge-Render
 
-[0.1.0-preview.1](https://github.com/tinker-net/Sutge-Render/releases/tag/v0.1.0-preview.1) is the first preview.
+[0.1.0-preview.2](https://github.com/tinker-net/Sutge-Render/releases/tag/v0.1.0-preview.2) is the current preview.
 
 Native C++20 audio renderer engine for Linux and Raspberry Pi. This stage builds
 `sutge-play`, the command-line entry point for exercising the complete HTTP-to-ALSA
@@ -78,7 +78,8 @@ or `~/.config/sutge-render/settings.conf`. Pass `--config FILE` before
   exact rate, channel count and compatible integer representation on a
   `hw:` device.
 - A single ALSA writer plays the current track. A separate bounded decode
-  queue can preload the next one. When the format matches and the next
+  queue can preload the next finite track once the current one is ready.
+  Live streams and repeated URIs are opened in sequence. When the format matches and the next
   track is ready, the writer keeps the same device stream. Position derives
   from frames submitted minus ALSA's queued hardware delay.
 - Native tests exercise interrupted HTTP transfers, PCM sample equality,

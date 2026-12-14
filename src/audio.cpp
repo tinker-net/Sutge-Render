@@ -21,28 +21,32 @@ struct Cancelled {};
 
 class DecodedTrack {
 public:
-    DecodedTrack(AudioSource source, const AudioOptions& options)
-        : source_(std::move(source)), worker_([this, options](std::stop_token stop) {
-              try {
-                  audio::decode(source_, options.dsd != DsdOutput::disabled, stop, [&](Block block) {
-                      std::unique_lock lock(mutex_);
-                      if (!changed_.wait(lock, stop, [&] { return queue_.size() < max_blocks; })) {
-                          throw Cancelled{};
-                      }
-                      if (stop.stop_requested()) throw Cancelled{};
-                      queue_.push_back(std::move(block));
-                      changed_.notify_all();
-                  }, options.http_retries, options.http_stall_seconds);
-              } catch (const Cancelled&) {
-              } catch (...) {
-                  failure_ = std::current_exception();
-              }
-              {
-                  std::lock_guard lock(mutex_);
-                  done_ = true;
-              }
-              changed_.notify_all();
-          }) {}
+    explicit DecodedTrack(AudioSource source) : source_(std::move(source)) {}
+
+    void start(const AudioOptions& options) {
+        if (worker_.joinable()) return;
+        worker_ = std::jthread([this, options](std::stop_token stop) {
+            try {
+                audio::decode(source_, options.dsd != DsdOutput::disabled, stop, [&](Block block) {
+                    std::unique_lock lock(mutex_);
+                    if (!changed_.wait(lock, stop, [&] { return queue_.size() < max_blocks; })) {
+                        throw Cancelled{};
+                    }
+                    if (stop.stop_requested()) throw Cancelled{};
+                    queue_.push_back(std::move(block));
+                    changed_.notify_all();
+                }, options.http_retries, options.http_stall_seconds);
+            } catch (const Cancelled&) {
+            } catch (...) {
+                failure_ = std::current_exception();
+            }
+            {
+                std::lock_guard lock(mutex_);
+                done_ = true;
+            }
+            changed_.notify_all();
+        });
+    }
 
     const AudioSource& source() const { return source_; }
     void cancel() { worker_.request_stop(); }
@@ -137,6 +141,7 @@ struct AudioSession::Impl {
     std::mutex mutex;
     std::mutex pause_mutex;
     std::condition_variable_any pause_changed;
+    std::shared_ptr<DecodedTrack> current;
     std::shared_ptr<DecodedTrack> next;
     bool running = false;
     bool paused = false;
@@ -145,8 +150,13 @@ struct AudioSession::Impl {
         validate_audio_options(options);
     }
 
-    std::shared_ptr<DecodedTrack> make_track(AudioSource source) const {
-        return std::make_shared<DecodedTrack>(std::move(source), options);
+    // The current resource gets the first request. Reused URIs and live
+    // streams can share one server-side reader, so open those in sequence.
+    void prefetch() {
+        if (current && next && !current->source().live && !next->source().live &&
+            current->source().uri != next->source().uri) {
+            next->start(options);
+        }
     }
 
     struct ReadyTrack {
@@ -159,7 +169,9 @@ struct AudioSession::Impl {
             std::shared_ptr<DecodedTrack> candidate;
             {
                 std::lock_guard lock(mutex);
+                current.reset();
                 candidate = next;
+                if (candidate) candidate->start(options);
             }
             if (!candidate) return {};
             std::optional<Block> first;
@@ -186,7 +198,8 @@ struct AudioSession::Impl {
         audio::AlsaOutput output(options.device);
         Timeline timeline(report);
         std::optional<Format> active_format;
-        auto track = make_track(std::move(source));
+        auto track = std::make_shared<DecodedTrack>(std::move(source));
+        track->start(options);
         auto first = track->pop(stop);
         std::uint64_t sequence = 0;
         std::chrono::steady_clock::time_point next_report{};
@@ -226,6 +239,11 @@ struct AudioSession::Impl {
                          {track->source().uri, ++sequence, first->start_us, first->duration_us,
                           output.xruns(), output.status(), track->source().live,
                           track->source().id, track->source().metadata});
+            {
+                std::lock_guard lock(mutex);
+                current = track;
+                prefetch();
+            }
 
             std::array<unsigned char, 8> partial{};
             std::size_t carried = 0;
@@ -315,12 +333,13 @@ void AudioSession::set_next(std::string uri) {
 }
 
 void AudioSession::set_next(AudioSource source) {
-    auto successor = source.uri.empty() ? nullptr : impl_->make_track(std::move(source));
+    auto successor = source.uri.empty() ? nullptr : std::make_shared<DecodedTrack>(std::move(source));
     {
         std::lock_guard lock(impl_->mutex);
         std::swap(impl_->next, successor);
+        if (successor) successor->cancel();
+        impl_->prefetch();
     }
-    if (successor) successor->cancel();
 }
 
 void AudioSession::set_paused(bool paused) {
@@ -364,12 +383,14 @@ AudioResult AudioSession::play(AudioSource source, std::stop_token stop,
         error = "Unhandled audio callback failure";
         result = AudioResult::error;
     }
-    std::shared_ptr<DecodedTrack> pending;
+    std::shared_ptr<DecodedTrack> current, pending;
     {
         std::lock_guard lock(impl_->mutex);
+        current = std::move(impl_->current);
         pending = std::move(impl_->next);
         impl_->running = false;
     }
+    if (current) current->cancel();
     if (pending) pending->cancel();
     return result;
 }

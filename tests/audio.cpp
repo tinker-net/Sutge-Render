@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -269,23 +270,35 @@ void verify_alsa_sequence() {
     }
     const auto a = wave(24, 48000, first);
     const auto b = wave(24, 48000, second);
+    const auto native_dsd = dff("\x01\x81\x02\x82\x03\x83\x04\x84");
+    std::atomic<bool> current_requested{false};
+    std::atomic<bool> premature_request{false};
     HttpServer server([&](int client, const std::string& request) {
         if (request.starts_with("GET /missing ")) {
             HttpServer::send_text(client, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+        } else if (request.starts_with("GET /second ")) {
+            if (!current_requested) premature_request = true;
+            HttpServer::ok(client, b);
+        } else if (request.starts_with("GET /native ")) {
+            HttpServer::ok(client, native_dsd);
         } else {
-            HttpServer::ok(client, request.starts_with("GET /second ") ? b : a);
+            current_requested = true;
+            HttpServer::ok(client, premature_request ? wave(24, 48000, "") : a);
         }
     });
     std::vector<std::uint64_t> tracks;
     std::string error;
     AudioSession session({"hw:TEST,0"});
     session.set_next(server.base() + "/second");
+    // Give an eager prefetch time to reach the origin before Play.
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
     const auto result = session.play(server.base() + "/first", {}, [&](const AudioProgress& progress) {
         if (tracks.empty() || tracks.back() != progress.track) tracks.push_back(progress.track);
         check(progress.xruns == 0);
     }, error);
     if (!error.empty()) std::cerr << error << '\n';
     check(result == AudioResult::eof);
+    check(!premature_request);
     check((tracks == std::vector<std::uint64_t>{1, 2}));
 
     const auto read_capture = [&] {
@@ -298,6 +311,12 @@ void verify_alsa_sequence() {
     const auto failed_next = session.play(server.base() + "/first", {}, {}, error);
     check(failed_next == AudioResult::error && error.find("HTTP 404") != error.npos);
     check(read_capture() == first);
+
+    AudioSession native({"hw:TEST,0", DsdOutput::native});
+    const auto dsd_result = native.play(server.base() + "/native", {}, {}, error);
+    if (!error.empty()) std::cerr << error << '\n';
+    check(dsd_result == AudioResult::eof);
+    check(read_capture() == "\x01\x02\x03\x04\x81\x82\x83\x84");
     std::filesystem::remove_all(temp);
 }
 
