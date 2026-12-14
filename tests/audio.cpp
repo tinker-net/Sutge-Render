@@ -68,6 +68,42 @@ void verify_padded_wave() {
     check(decoded == Bytes(pcm.begin(), pcm.end()));
 }
 
+void verify_wav_length_compatibility() {
+    std::string samples(6000, '\0');
+    for (std::size_t i = 0; i < samples.size(); ++i) samples[i] = static_cast<char>(i * 13);
+    const auto padded = wave(24, 48000, samples + std::string(2, '\0'));
+    const auto truncated = padded.substr(0, padded.size() - 8);
+    auto unknown = wave(24, 48000, samples);
+    const auto data_size = unknown.size() - samples.size() - 4;
+    std::string placeholder;
+    word(placeholder, 0x7fffc000, 4);
+    unknown.replace(data_size, 4, placeholder);
+    HttpServer server([&](int client, const std::string& request) {
+        if (request.starts_with("GET /truncated ")) HttpServer::ok(client, truncated);
+        else if (request.starts_with("GET /unknown ")) HttpServer::ok(client, unknown);
+        else HttpServer::ok(client, padded);
+    });
+
+    for (const auto* path : {"/padded", "/unknown"}) {
+        std::string output;
+        bool marker = false;
+        decode(server.base() + path, false, {}, [&](Block block) {
+            const auto format = output_formats(block.format, DsdOutput::disabled).front();
+            const auto packed = pack(block.samples, block.format, format, marker);
+            output.append(packed.begin(), packed.end());
+        });
+        check(output == samples);
+    }
+
+    bool failed = false;
+    try {
+        decode(server.base() + "/truncated", false, {}, [](Block) {});
+    } catch (const std::runtime_error&) {
+        failed = true;
+    }
+    check(failed);
+}
+
 std::string dff_chunk(std::string tag, const std::string& value) {
     word(tag, value.size(), 8, true);
     tag += value;
@@ -118,9 +154,14 @@ void verify_dsd() {
     const std::string samples(data.begin(), data.end());
     const auto fixture = dff(samples);
     const auto seekable = dff(samples + samples);
+    auto short_form = fixture;
+    std::string declared_size;
+    word(declared_size, fixture.size() - 16, 8, true);
+    short_form.replace(4, 8, declared_size);
     const auto truncated = fixture.substr(0, fixture.size() - 2);
     HttpServer server([&](int client, const std::string& request) {
         if (request.starts_with("GET /seek ")) HttpServer::ok(client, seekable);
+        else if (request.starts_with("GET /short-form ")) HttpServer::ok(client, short_form);
         else HttpServer::ok(client, request.starts_with("GET /truncated ") ? truncated : fixture);
     });
 
@@ -130,6 +171,11 @@ void verify_dsd() {
         decoded.insert(decoded.end(), block.samples.begin(), block.samples.end());
     });
     check(decoded == data);
+    Bytes recovered;
+    decode(server.base() + "/short-form", true, {}, [&](Block block) {
+        recovered.insert(recovered.end(), block.samples.begin(), block.samples.end());
+    });
+    check(recovered == data);
     Bytes seek_result;
     decode(AudioSource{server.base() + "/seek", false, 13}, true, {}, [&](Block block) {
         check(block.duration_us == 23 && block.start_us == 11);
@@ -367,6 +413,7 @@ int main() {
         }
     }
     verify_padded_wave();
+    verify_wav_length_compatibility();
     verify_dsd();
     verify_streaming_dsd();
     verify_seek();

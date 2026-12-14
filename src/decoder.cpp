@@ -6,6 +6,7 @@ extern "C" {
 #include <libavformat/avformat.h>
 #include <libavutil/error.h>
 #include <libavutil/intreadwrite.h>
+#include <libavutil/opt.h>
 #include <libavutil/samplefmt.h>
 }
 
@@ -146,16 +147,11 @@ struct DffChunk {
     std::uint64_t padded_size() const { return size + (size & 1); }
 };
 
-DffChunk dff_chunk(DffInput& input, std::uint64_t& remaining) {
+DffChunk dff_chunk(DffInput& input) {
     DffChunk chunk;
-    if (remaining < chunk.header.size()) throw std::runtime_error("Invalid DSDIFF chunk header");
     input.read(chunk.header);
-    remaining -= chunk.header.size();
     chunk.size = AV_RB64(chunk.header.data() + 4);
-    if (chunk.size > remaining || chunk.padded_size() > remaining) {
-        throw std::runtime_error("DSDIFF chunk exceeds its container");
-    }
-    remaining -= chunk.padded_size();
+    if (chunk.size > INT64_MAX) throw std::runtime_error("Invalid DSDIFF chunk length");
     return chunk;
 }
 
@@ -169,7 +165,12 @@ void dff_properties(DffInput& input, const DffChunk& properties, Format& format,
     }
     auto remaining = properties.size - 4;
     while (remaining) {
-        const auto chunk = dff_chunk(input, remaining);
+        if (remaining < 12) throw std::runtime_error("Invalid DSDIFF sound property header");
+        const auto chunk = dff_chunk(input);
+        remaining -= chunk.header.size();
+        if (chunk.size > remaining) throw std::runtime_error("DSDIFF sound property exceeds PROP chunk");
+        const auto stored = std::min(chunk.padded_size(), remaining);
+        remaining -= stored;
         std::size_t consumed = 0;
         if (chunk.is("FS  ") || chunk.is("CMPR")) {
             if (chunk.size < value.size()) throw std::runtime_error("Invalid DSDIFF sound property");
@@ -191,17 +192,18 @@ void dff_properties(DffInput& input, const DffChunk& properties, Format& format,
                 throw std::runtime_error("Unsupported DSDIFF channel layout");
             }
         }
-        input.skip(chunk.padded_size() - consumed);
+        input.skip(stored - consumed);
     }
     input.skip(properties.size & 1);
 }
 
-void decode_dff(DffInput& input, std::uint64_t remaining, std::int64_t start,
-                const Submit& submit) {
+void decode_dff(DffInput& input, std::int64_t start, const Submit& submit) {
     Format format{Encoding::dsd, 0, 0, 1};
     bool uncompressed = false;
-    while (remaining) {
-        const auto chunk = dff_chunk(input, remaining);
+    // Streaming senders may disagree with the outer FRM8 size. Validate
+    // properties and audio against their own lengths and the bytes received.
+    for (;;) {
+        const auto chunk = dff_chunk(input);
         if (chunk.is("PROP")) {
             dff_properties(input, chunk, format, uncompressed);
             continue;
@@ -232,10 +234,19 @@ void decode_dff(DffInput& input, std::uint64_t remaining, std::int64_t start,
         // The DSD chunk defines the end of the audio even if HTTP remains open.
         return;
     }
-    throw std::runtime_error("DSDIFF stream has no audio chunk");
 }
 
 struct RangeSeekFailed {};
+
+struct WavLength {
+    std::optional<std::int64_t> frames;
+    unsigned trailing_bytes = 0;
+};
+
+bool wav_streaming_size(std::uint64_t size) {
+    return size == 0x7fffbffc || size == 0x7fffc000 ||
+           size == 0x7fffffff || size == 0xffffffff;
+}
 
 class Input {
 public:
@@ -288,16 +299,18 @@ public:
         }
     }
 
-    std::optional<std::int64_t> wav_frames(unsigned alignment) const {
+    std::optional<WavLength> wav_length(unsigned alignment) const {
         if (!alignment || prefix_.size() < 12 || std::memcmp(prefix_.data(), "RIFF", 4) ||
             std::memcmp(prefix_.data() + 8, "WAVE", 4)) return {};
         auto chunks = std::span(prefix_).subspan(12);
         while (chunks.size() >= 8) {
             const auto size = wav_le(chunks.subspan(4, 4));
             if (std::memcmp(chunks.data(), "data", 4) == 0) {
-                if (!size || size >= 0x7fffffffu) return {}; // Common streaming placeholders.
-                if (size % alignment) throw std::runtime_error("Partial PCM frame in WAV data chunk");
-                return size / alignment;
+                const auto end = std::uint64_t(prefix_.size() - chunks.size()) + 8 + size;
+                if (!size || wav_streaming_size(size) || wav_streaming_size(end) || wav_streaming_size(end - 8)) {
+                    return WavLength{};
+                }
+                return WavLength{size / alignment, size % alignment};
             }
             const auto padded = std::uint64_t(size) + (size & 1);
             if (padded > chunks.size() - 8) return {};
@@ -322,6 +335,7 @@ public:
     }
 
     bool boundary() const { return boundary_; }
+    bool clean_eof() const { return clean_eof_; }
 
     std::optional<HttpStream::Resource> resource() const { return stream_.http->resource(); }
 
@@ -351,6 +365,7 @@ private:
     HttpStream::Read read_part(std::size_t bytes) {
         if (boundary_) return {{}, false, HttpStream::Status::eof};
         auto part = stream_.read(bytes, stop_);
+        if (part.status == HttpStream::Status::eof) clean_eof_ = true;
         if (!part.discontinuity) return part;
         stream_.hold(std::move(part.bytes));
         boundary_ = true;
@@ -388,6 +403,7 @@ private:
     std::vector<unsigned char> prefix_;
     bool capture_header_ = true;
     bool boundary_ = false;
+    bool clean_eof_ = false;
     bool seek_failed_ = false;
     unsigned char* avio_buffer_ = nullptr;
     AVIOContext* io_ = nullptr;
@@ -505,13 +521,16 @@ void decode_segment(Input& reader, const AudioSource& source, std::stop_token st
 
     const Format format{Encoding::pcm, static_cast<unsigned>(parameters.sample_rate),
                         static_cast<unsigned>(parameters.ch_layout.nb_channels), static_cast<unsigned>(bits)};
-    auto expected = pcm_codec(codec_id) && parameters.block_align > 0
-        ? reader.wav_frames(static_cast<unsigned>(parameters.block_align)) : std::nullopt;
-    if (!expected && stream.duration != AV_NOPTS_VALUE &&
+    const auto wav = pcm_codec(codec_id) && parameters.block_align > 0
+        ? reader.wav_length(static_cast<unsigned>(parameters.block_align)) : std::nullopt;
+    const bool wav_unknown = wav && !wav->frames;
+    if (wav_unknown) check(av_opt_set_int(input->priv_data, "ignore_length", 1, 0), "Opening streaming WAV");
+    auto expected = wav ? wav->frames : std::nullopt;
+    if (!wav && stream.duration != AV_NOPTS_VALUE &&
         (pcm_codec(codec_id) || codec_id == AV_CODEC_ID_FLAC)) {
         expected = av_rescale_q(stream.duration, stream.time_base, AVRational{1, static_cast<int>(format.rate)});
     }
-    const auto duration = source.live ? -1 : expected ?
+    const auto duration = source.live || wav_unknown ? -1 : expected ?
         av_rescale(*expected, 1000000, format.rate) : duration_us(stream, *input);
     auto skip_frames = av_rescale_rnd(source.start_us, format.rate, 1000000, AV_ROUND_DOWN);
     if (skip_frames < 0 || (expected && !source.live && skip_frames && skip_frames >= *expected)) {
@@ -564,12 +583,28 @@ void decode_segment(Input& reader, const AudioSource& source, std::stop_token st
         if (result == AVERROR_EOF) break;
         reader.verify(result, "Reading audio packet");
         if (packet->stream_index == index) {
+            const auto alignment = parameters.block_align;
+            const bool wav_boundary = wav && wav->trailing_bytes &&
+                frames + packet->size / alignment == *wav->frames &&
+                static_cast<unsigned>(packet->size % alignment) <= wav->trailing_bytes;
             if (packet->flags & AV_PKT_FLAG_CORRUPT) {
-                if (!source.live || !reader.boundary()) throw std::runtime_error("Corrupt or truncated audio packet");
-                if (!pcm_codec(codec_id) || parameters.block_align <= 0) break;
-                const int aligned = packet->size - packet->size % parameters.block_align;
-                if (!aligned) break;
-                av_shrink_packet(packet.get(), aligned);
+                if (reader.clean_eof() && (wav_boundary || (wav_unknown && packet->size % alignment == 0))) {
+                    packet->flags &= ~AV_PKT_FLAG_CORRUPT;
+                } else if (source.live && reader.boundary()) {
+                    if (!pcm_codec(codec_id) || alignment <= 0) break;
+                    const auto aligned = packet->size - packet->size % alignment;
+                    if (!aligned) break;
+                    av_shrink_packet(packet.get(), aligned);
+                } else {
+                    throw std::runtime_error("Corrupt or truncated audio packet");
+                }
+            }
+            if (wav_boundary && packet->size % alignment) {
+                av_shrink_packet(packet.get(), packet->size - packet->size % alignment);
+                if (!packet->size) {
+                    av_packet_unref(packet.get());
+                    continue;
+                }
             }
             if (skip_frames && pcm_codec(codec_id) && parameters.block_align > 0 &&
                 packet->size % parameters.block_align == 0 &&
@@ -617,11 +652,9 @@ void decode(const AudioSource& source, bool allow_dsd, std::stop_token stop, con
         if (header.size() == form_header_size && std::memcmp(header.data(), "FRM8", 4) == 0 &&
             std::memcmp(header.data() + 12, "DSD ", 4) == 0) {
             if (!allow_dsd) throw std::runtime_error("DSD output disabled");
-            const auto size = AV_RB64(header.data() + 4);
-            if (size < 4 || size > INT64_MAX) throw std::runtime_error("Invalid DSDIFF form length");
             DffInput reader(*stream, stop);
             try {
-                decode_dff(reader, size - 4, source.start_us, submit);
+                decode_dff(reader, source.start_us, submit);
             } catch (const DffCancelled&) {
             }
             return;
