@@ -176,8 +176,17 @@ struct HttpStream::Impl {
         changed.notify_all();
     }
 
+    struct Transfer {
+        CURL* curl;
+        Response response;
+        std::chrono::steady_clock::time_point last_data = std::chrono::steady_clock::now();
+        bool stalled = false;
+    };
+
     static size_t headers(char* data, size_t size, size_t count, void* context) noexcept {
-        auto& response = *static_cast<Response*>(context);
+        auto& transfer = *static_cast<Transfer*>(context);
+        auto& response = transfer.response;
+        transfer.last_data = std::chrono::steady_clock::now();
         try {
             std::string_view line(data, size * count);
             if (line.starts_with("HTTP/")) {
@@ -222,17 +231,13 @@ struct HttpStream::Impl {
         }
     }
 
-    struct Transfer {
-        CURL* curl;
-        Response response;
-    };
-
     static size_t write(char* data, size_t size, size_t count, void* context) noexcept {
         auto& transfer = *static_cast<Transfer*>(context);
         auto& response = transfer.response;
         auto& stream = response.stream;
         try {
             const auto length = size * count;
+            transfer.last_data = std::chrono::steady_clock::now();
             if (response.status < 200 || response.status >= 300) return length;
             if (!response.acceptable) {
                 char* url = nullptr;
@@ -258,6 +263,9 @@ struct HttpStream::Impl {
                 stream.received += copy;
                 stream.changed.notify_all();
             }
+            // libcurl is blocked on this callback while the consumer queue is
+            // full. That pause is backpressure, not origin inactivity.
+            transfer.last_data = std::chrono::steady_clock::now();
             return length;
         } catch (...) {
             return 0;
@@ -265,7 +273,14 @@ struct HttpStream::Impl {
     }
 
     static int progress(void* context, curl_off_t, curl_off_t, curl_off_t, curl_off_t) noexcept {
-        return static_cast<Impl*>(context)->cancelled ? 1 : 0;
+        auto& transfer = *static_cast<Transfer*>(context);
+        const auto& stream = transfer.response.stream;
+        if (stream.cancelled) return 1;
+        if (std::chrono::steady_clock::now() - transfer.last_data >= std::chrono::seconds(stream.stall_seconds)) {
+            transfer.stalled = true;
+            return 1;
+        }
+        return 0;
     }
 
     void run() {
@@ -285,16 +300,14 @@ struct HttpStream::Impl {
             curl_easy_setopt(handle, CURLOPT_FAILONERROR, 1L);
             curl_easy_setopt(handle, CURLOPT_NOSIGNAL, 1L);
             curl_easy_setopt(handle, CURLOPT_CONNECTTIMEOUT, 5L);
-            curl_easy_setopt(handle, CURLOPT_LOW_SPEED_LIMIT, 1L);
-            curl_easy_setopt(handle, CURLOPT_LOW_SPEED_TIME, stall_seconds);
             curl_easy_setopt(handle, CURLOPT_ERRORBUFFER, detail.data());
             curl_easy_setopt(handle, CURLOPT_HEADERFUNCTION, &headers);
-            curl_easy_setopt(handle, CURLOPT_HEADERDATA, &transfer.response);
+            curl_easy_setopt(handle, CURLOPT_HEADERDATA, &transfer);
             curl_easy_setopt(handle, CURLOPT_WRITEFUNCTION, &write);
             curl_easy_setopt(handle, CURLOPT_WRITEDATA, &transfer);
             curl_easy_setopt(handle, CURLOPT_NOPROGRESS, 0L);
             curl_easy_setopt(handle, CURLOPT_XFERINFOFUNCTION, &progress);
-            curl_easy_setopt(handle, CURLOPT_XFERINFODATA, this);
+            curl_easy_setopt(handle, CURLOPT_XFERINFODATA, &transfer);
 
             std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> request_headers(nullptr, curl_slist_free_all);
             if (received) {
@@ -320,16 +333,17 @@ struct HttpStream::Impl {
 
             // An established broadcast gets a fresh recovery budget after a
             // later disconnect. Short failing responses still exhaust retries.
-            if (mode == Mode::live && received && retries > 0 &&
+            if (mode == Mode::live && received >= 64 * 1024 && retries > 0 &&
                 std::chrono::steady_clock::now() - connected_at >= std::chrono::seconds(30)) {
                 attempt = 0;
             }
             const bool can_resume = mode == Mode::live || !received ||
                                     (total && received < *total && !identity.empty());
             if (attempt >= retries || !can_resume ||
-                (!transient(result, code) && !(mode == Mode::live && complete))) {
+                (!transfer.stalled && !transient(result, code) && !(mode == Mode::live && complete))) {
                 auto failure = "HTTP " + std::to_string(code) + " at byte " + std::to_string(received);
-                if (detail[0]) failure += ": " + std::string(detail.data());
+                if (transfer.stalled) failure += ": no data for " + std::to_string(stall_seconds) + " s";
+                else if (detail[0]) failure += ": " + std::string(detail.data());
                 finish(Status::failed, std::move(failure));
                 return;
             }

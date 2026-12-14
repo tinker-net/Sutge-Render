@@ -27,6 +27,7 @@ Received read_all(HttpStream& stream) {
 
 int main() {
     std::atomic<int> live_attempts = 0;
+    std::atomic<bool> stalled_socket_closed = false;
     HttpServer server([&](int client, const std::string& request) {
         const auto path = request.substr(4, request.find(' ', 4) - 4);
         const auto send = [=](std::string_view text) { HttpServer::send_text(client, text); };
@@ -46,6 +47,7 @@ int main() {
             }
         } else if (request.find("Range: bytes=3-") != request.npos) {
             check(request.find("If-Range: \"old\"") != request.npos);
+            if (path == "/stall") check(!stalled_socket_closed);
             if (path == "/ignored") {
                 HttpServer::ok(client, "abcdef");
                 return;
@@ -57,13 +59,17 @@ int main() {
         } else {
             const std::string tag = path == "/weak" ? "W/\"old\"" : "\"old\"";
             send("HTTP/1.1 200 OK\r\nContent-Length: 6\r\nETag: " + tag + "\r\n\r\nabc");
+            if (path == "/stall") {
+                std::this_thread::sleep_for(3s);
+                stalled_socket_closed = true;
+            }
         }
     });
     const auto get = [&](std::string path, HttpStream::Mode mode = HttpStream::Mode::finite) {
         HttpStream stream(server.base() + path, mode, 2, 1, 1);
         return read_all(stream);
     };
-    for (const auto* path : {"/finite", "/resumed", "/redirect"}) {
+    for (const auto* path : {"/finite", "/resumed", "/redirect", "/stall"}) {
         const auto result = get(path);
         check(result.status == HttpStream::Status::eof && result.bytes == "abcdef" && !result.gap);
     }
@@ -75,6 +81,12 @@ int main() {
     check(missing.status == HttpStream::Status::failed && missing.bytes.empty());
     const auto live = get("/live", HttpStream::Mode::live);
     check(live.status == HttpStream::Status::failed && live.gap && live.bytes == "abcdef");
+
+    HttpStream backpressure(server.base() + "/finite", HttpStream::Mode::finite, 1, 0, 1);
+    check(backpressure.read(1).bytes == std::vector<unsigned char>{'a'});
+    std::this_thread::sleep_for(1250ms);
+    const auto rest = read_all(backpressure);
+    check(rest.status == HttpStream::Status::eof && rest.bytes == "bcdef");
 
     HttpStream cancelled(server.base() + "/finite", HttpStream::Mode::finite, 1);
     cancelled.cancel();
