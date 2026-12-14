@@ -76,7 +76,7 @@ struct Stream {
         : uri(source.uri), retries(retries), stall_seconds(stall_seconds),
           http(std::make_unique<HttpStream>(source.uri,
                source.live ? HttpStream::Mode::live : HttpStream::Mode::finite,
-               1024 * 1024, retries, stall_seconds)) {}
+               HttpStream::default_capacity, retries, stall_seconds)) {}
 
     HttpStream::Read read(std::size_t bytes, std::stop_token stop) {
         if (offset == pending.size()) return http->read(bytes, stop);
@@ -93,7 +93,7 @@ struct Stream {
     }
 
     void seek(HttpStream::Resource resource, std::uint64_t offset, std::stop_token stop) {
-        auto candidate = std::make_unique<HttpStream>(uri, HttpStream::Mode::finite, 1024 * 1024,
+        auto candidate = std::make_unique<HttpStream>(uri, HttpStream::Mode::finite, HttpStream::default_capacity,
             retries, stall_seconds, HttpStream::RangeRequest{std::move(resource), offset});
         auto first = candidate->read(1, stop);
         if (first.bytes.empty() || first.status == HttpStream::Status::failed) {

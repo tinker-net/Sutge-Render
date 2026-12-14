@@ -63,9 +63,12 @@ or `~/.config/sutge-render/settings.conf`. Pass `--config FILE` before
 
 ## Audio path
 
-- A bounded libcurl buffer feeds FFmpeg through a cancellable custom I/O
-  context. Continuation after an interrupted finite response requires an exact
-  range and a stable strong ETag. If the origin replaces a resource, ignores
+- A 4 MiB HTTP buffer per source feeds FFmpeg through a cancellable custom I/O
+  context. Playback can begin as soon as the first frames are ready. The current
+  and prefetched sources have separate buffers. The capacity uses the
+  [MPD default for its internal audio buffer](https://mpd.readthedocs.io/en/stable/user.html#buffer-settings)
+  as a reference for memory sizing. Continuation after an interrupted finite
+  response requires an exact range and a stable strong ETag. If the origin replaces a resource, ignores
   the range or offers no validator, playback reports an error instead of
   replaying or splicing unverified data.
 - Decode workers normalize integer PCM without changing sample values and pass

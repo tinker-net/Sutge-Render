@@ -13,6 +13,8 @@ namespace sutge {
 
 class HttpStream {
 public:
+    static constexpr std::size_t default_capacity = 4 * 1024 * 1024;
+
     enum class Mode { finite, live };
     enum class Status { running, eof, failed, cancelled };
 
@@ -34,7 +36,7 @@ public:
         std::uint64_t offset;
     };
 
-    explicit HttpStream(std::string uri, Mode mode, std::size_t capacity = 1024 * 1024,
+    explicit HttpStream(std::string uri, Mode mode, std::size_t capacity = default_capacity,
                         unsigned retries = 5, long stall_seconds = 10,
                         std::optional<RangeRequest> range = std::nullopt);
     ~HttpStream();
