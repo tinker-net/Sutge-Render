@@ -624,7 +624,7 @@ void decode_segment(Input& reader, const AudioSource& source, std::stop_token st
                     if (!aligned) break;
                     av_shrink_packet(packet.get(), aligned);
                 } else {
-                    throw std::runtime_error("Corrupt or truncated audio packet");
+                    reader.verify(AVERROR_INVALIDDATA, "Corrupt or truncated audio packet");
                 }
             }
             if (wav_boundary && packet->size % alignment) {

@@ -79,7 +79,11 @@ void verify_wav_length_compatibility() {
     word(placeholder, 0x7fffc000, 4);
     unknown.replace(data_size, 4, placeholder);
     HttpServer server([&](int client, const std::string& request) {
-        if (request.starts_with("GET /truncated ")) HttpServer::ok(client, truncated);
+        if (request.starts_with("GET /dropped ")) {
+            HttpServer::send_text(client, "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(padded.size()) +
+                                          "\r\nConnection: close\r\n\r\n");
+            HttpServer::send_text(client, truncated);
+        } else if (request.starts_with("GET /truncated ")) HttpServer::ok(client, truncated);
         else if (request.starts_with("GET /unknown ")) HttpServer::ok(client, unknown);
         else HttpServer::ok(client, padded);
     });
@@ -100,6 +104,15 @@ void verify_wav_length_compatibility() {
         decode(server.base() + "/truncated", false, {}, [](Block) {});
     } catch (const std::runtime_error&) {
         failed = true;
+    }
+    check(failed);
+
+    failed = false;
+    try {
+        decode(server.base() + "/dropped", false, {}, [](Block) {});
+    } catch (const std::runtime_error& error) {
+        failed = true;
+        check(std::string_view(error.what()).starts_with("HTTP 200 at byte " + std::to_string(truncated.size())));
     }
     check(failed);
 }
