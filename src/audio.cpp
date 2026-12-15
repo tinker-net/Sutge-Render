@@ -53,6 +53,11 @@ public:
     const AudioSource& source() const { return source_; }
     void cancel() { worker_.request_stop(); }
 
+    bool finished() {
+        std::lock_guard lock(mutex_);
+        return done_ && !failure_;
+    }
+
     std::optional<Block> pop(std::stop_token stop, const std::function<void()>& while_waiting = {}) {
         std::unique_lock lock(mutex_);
         const auto ready = [&] { return done_ || !queue_.empty(); };
@@ -162,11 +167,11 @@ struct AudioSession::Impl {
         validate_audio_options(options);
     }
 
-    // The current resource gets the first request. Reused URIs and live
-    // streams can share one server-side reader, so open those in sequence.
+    // Let the current decoder close its HTTP stream before opening the next
+    // resource. The decoded queue and ALSA still hold the current track's tail.
     void prefetch() {
         if (current && next && !current->source().live && !next->source().live &&
-            current->source().uri != next->source().uri) {
+            current->source().uri != next->source().uri && current->finished()) {
             next->start(options);
         }
     }
@@ -264,7 +269,12 @@ struct AudioSession::Impl {
             std::size_t carried = 0;
             const auto pop = [&] {
                 try {
-                    return track->pop(stop, pump_output);
+                    auto block = track->pop(stop, pump_output);
+                    if (block && track->finished()) {
+                        std::lock_guard lock(mutex);
+                        prefetch();
+                    }
+                    return block;
                 } catch (const Cancelled&) {
                     throw;
                 } catch (...) {

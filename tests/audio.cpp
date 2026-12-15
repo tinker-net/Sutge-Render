@@ -378,14 +378,14 @@ void verify_alsa_sequence() {
     check(setenv("ALSA_CONFIG_PATH", config.c_str(), 1) == 0);
 
     std::string first, second;
-    for (unsigned i = 0; i < 8194; ++i) {
+    for (unsigned i = 0; i < 65538; ++i) {
         word(first, i * 0x7ce941u, 3);
         word(second, i * 0x50c5d3u, 3);
     }
     const auto a = wave(24, 48000, first);
     const auto b = wave(24, 48000, second);
     const auto native_dsd = dff("\x01\x81\x02\x82\x03\x83\x04\x84\x05\x85");
-    std::atomic<bool> current_requested{false};
+    std::atomic<bool> current_sent{false};
     std::atomic<bool> premature_request{false};
     std::atomic<bool> position_reported{false};
     std::atomic<bool> next_wait_timed_out{false};
@@ -393,7 +393,7 @@ void verify_alsa_sequence() {
         if (request.starts_with("GET /missing ")) {
             HttpServer::send_text(client, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
         } else if (request.starts_with("GET /second ")) {
-            if (!current_requested) premature_request = true;
+            if (!current_sent) premature_request = true;
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
             while (!position_reported && std::chrono::steady_clock::now() < deadline) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -403,8 +403,20 @@ void verify_alsa_sequence() {
         } else if (request.starts_with("GET /native ")) {
             HttpServer::ok(client, native_dsd);
         } else {
-            current_requested = true;
-            HttpServer::ok(client, premature_request ? wave(24, 48000, "") : a);
+            current_sent = false;
+            HttpServer::send_text(client, "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(a.size()) +
+                                          "\r\nConnection: close\r\n\r\n");
+            constexpr std::size_t first_part = 96 * 1024;
+            HttpServer::send_text(client, std::string_view(a).substr(0, first_part));
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(350);
+            while (!premature_request && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            // Model a server with one media reader that abandons the current
+            // response as soon as the renderer opens the next track.
+            if (premature_request) return;
+            current_sent = true;
+            HttpServer::send_text(client, std::string_view(a).substr(first_part));
         }
     });
     std::vector<std::uint64_t> tracks;
