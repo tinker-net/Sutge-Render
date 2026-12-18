@@ -10,6 +10,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev libasound2-dev libavformat-dev libavcodec-dev libavutil-dev libmicrohttpd-dev pkg-config
+      - run: sh -n packaging/install-service.sh
       - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
       - run: cmake --build build --parallel 4
       - run: SUTGE_REQUIRE_UPNP_WIRE=1 ctest --test-dir build --output-on-failure

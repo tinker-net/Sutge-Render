@@ -1,6 +1,6 @@
 # Sutge-Render
 
-[Sutge-Render 0.2.1](https://github.com/tinker-net/Sutge-Render/releases/tag/v0.2.1) is the current release.
+[Sutge-Render 0.2.2](https://github.com/tinker-net/Sutge-Render/releases/tag/v0.2.2) is the current release.
 
 Sutge-Render is a native C++20 UPnP AV renderer for Linux and Raspberry Pi.
 `sutge-play renderer` runs the renderer and its configuration panel in one
@@ -80,6 +80,21 @@ The default settings file is `$XDG_CONFIG_HOME/sutge-render/settings.conf`
 or `~/.config/sutge-render/settings.conf`. Pass `--config FILE` before
 `web`, `mixer` or the playback arguments to use a different file.
 
+## Install as a service
+
+After building, install the binary, a dedicated `sutge-render` account and
+the systemd unit. Settings live in `/var/lib/sutge-render/settings.conf`;
+existing settings are kept. The script does not start or stop anything.
+
+```bash
+sh packaging/install-service.sh "hw:CARD=$ALSA_CARD_ID,DEV=0" native "MIXER CONTROL"
+sudo systemctl enable --now sutge-render
+```
+
+The DSD mode is `off`, `native` or `dop`; the mixer control name comes from
+`./build/sutge-play mixer "$DAC" list` and may be omitted. Stop any other
+renderer that uses the same DAC first.
+
 ## Audio path
 
 - A 4 MiB HTTP buffer per source feeds FFmpeg for PCM containers and the
@@ -95,8 +110,9 @@ or `~/.config/sutge-render/settings.conf`. Pass `--config FILE` before
   exact rate, channel count and compatible integer representation on a
   `hw:` device.
 - A single ALSA writer plays the current track. The next finite track can
-  open once the current decoder has closed its HTTP stream and the output
-  still has decoded audio in queue. Live streams and repeated URIs are opened
+  open once the current decoder has closed its HTTP stream, because
+  Audirvāna serves one stream at a time. About 2 s of decoded audio, sized
+  by time rather than block count, plus the ALSA buffer cover that opening. Live streams and repeated URIs are opened
   in sequence. When the format matches and the next track is ready, the writer keeps
   the same device stream. Position derives
   from frames submitted minus ALSA's queued hardware delay.
