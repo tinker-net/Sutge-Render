@@ -179,6 +179,41 @@ def play_sequence(label, tracks, *_):
           f"completed={completed} aborted={aborted} underruns={worst} stopped={ended}")
     return not aborted and status == "OK" and seen == tracks and worst == 0 and stopped_at is not None
 
+def alsa_state():
+    try: return re.search(r"state: (\S+)", open("/proc/asound/Lite/pcm0p/sub0/status").read()).group(1)
+    except (OSError, AttributeError): return "closed"
+
+def controls_sequence():
+    """Pause, resume and seek during playback, then end in STOPPED."""
+    aborted.clear(); completed.clear()
+    park(); soap("AVTransport", "Stop", InstanceID=0)
+    soap("AVTransport", "SetAVTransportURI", InstanceID=0, CurrentURI=BASE + "/pcm_a.wav",
+         CurrentURIMetaData=didl("/pcm_a.wav", *meta("/pcm_a.wav")))
+    soap("AVTransport", "Play", InstanceID=0, Speed=1)
+    time.sleep(4)
+    soap("AVTransport", "Pause", InstanceID=0); time.sleep(1.5)
+    paused = soap("AVTransport", "GetTransportInfo", InstanceID=0)["CurrentTransportState"]
+    dac_paused = alsa_state()
+    held = soap("AVTransport", "GetPositionInfo", InstanceID=0)["RelTime"]; time.sleep(2)
+    still = soap("AVTransport", "GetPositionInfo", InstanceID=0)["RelTime"]
+    soap("AVTransport", "Play", InstanceID=0, Speed=1); time.sleep(1.5)
+    resumed = soap("AVTransport", "GetTransportInfo", InstanceID=0)["CurrentTransportState"]
+    target = max(int(SECONDS) - 6, 5)
+    soap("AVTransport", "Seek", InstanceID=0, Unit="REL_TIME", Target=f"0:00:{target:02d}"); time.sleep(2)
+    after = soap("AVTransport", "GetPositionInfo", InstanceID=0)["RelTime"]
+    seconds = lambda t: sum(float(x) * m for x, m in zip(t.split(":"), (3600, 60, 1)))
+    deadline, state = time.monotonic() + SECONDS + 15, ""
+    while time.monotonic() < deadline:
+        state = soap("AVTransport", "GetTransportInfo", InstanceID=0)["CurrentTransportState"]
+        if state == "STOPPED": break
+        time.sleep(0.5)
+    park()
+    ok = (paused == "PAUSED_PLAYBACK" and held == still and resumed == "PLAYING"
+          and seconds(after) >= target and state == "STOPPED")
+    print(f"Controls: paused={paused} dac={dac_paused} held={held}->{still} resumed={resumed} "
+          f"seek {target}s -> {after} final={state}")
+    return ok
+
 CONTROL = discover_controls()
 print("controls:", CONTROL)
 print("protocol:", soap("ConnectionManager", "GetProtocolInfo")["Sink"])
@@ -190,6 +225,7 @@ results = [
     play_sequence("PCM 352.8k/32 gapless", ["/pcm_a.wav", "/pcm_b.wav"], "audio/wav", 352800, 32),
     ONLY or play_sequence("DSD64", ["/dsd64.dff"], "audio/dff", 2822400, 1),
     ONLY or play_sequence("PCM -> DSD64 (format change)", ["/pcm_b.wav", "/dsd64.dff"]),
+    ONLY or controls_sequence(),
     ONLY or play_sequence("DSD512 gapless", ["/dsd512_a.dff", "/dsd512_b.dff"], "audio/dff", 22579200, 1),
 ]
 print("RESULT:", "PASS" if all(results) else "FAIL")
