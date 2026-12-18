@@ -148,6 +148,10 @@ void AlsaOutput::drain(std::stop_token stop, const std::function<void()>& on_wai
         const auto result = snd_pcm_drain(pcm_);
         if (result == 0) return;
         if (result != -EAGAIN && result != -EINTR) check(result, "Draining ALSA");
+        // The device is opened non-blocking: the kernel then answers -EAGAIN
+        // while draining and still after the stream has drained to SETUP.
+        // Completion must be read from the state, or this never returns.
+        if (result == -EAGAIN && snd_pcm_state(pcm_) != SND_PCM_STATE_DRAINING) return;
         on_wait();
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
