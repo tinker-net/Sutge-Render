@@ -95,6 +95,11 @@ The DSD mode is `off`, `native` or `dop`; the mixer control name comes from
 `./build/sutge-play mixer "$DAC" list` and may be omitted. Stop any other
 renderer that uses the same DAC first.
 
+`tools/audirvana_sim.py` replays Audirvāna's observed behaviour against the
+running service with digital silence (one stream at a time, real-time
+delivery, PCM 352.8 kHz and DSD64/DSD512 sequences) and checks the native
+ALSA format, underruns and the final STOPPED state.
+
 ## Audio path
 
 - A 4 MiB HTTP buffer per source feeds FFmpeg for PCM containers and the
