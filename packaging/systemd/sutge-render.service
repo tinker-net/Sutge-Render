@@ -7,11 +7,9 @@ Wants=network-online.target
 Type=simple
 User=sutge-render
 Group=audio
-# Settings saved from the panel; the UPnP UUID derives from this path.
+# Settings file; the UPnP UUID derives from this path.
 StateDirectory=sutge-render
 ExecStart=/usr/local/bin/sutge-play --config /var/lib/sutge-render/settings.conf renderer
-# The panel listens on port 80.
-AmbientCapabilities=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
 Restart=on-failure
 RestartSec=5

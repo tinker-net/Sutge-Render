@@ -9,23 +9,24 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev libasound2-dev libavformat-dev libavcodec-dev libavutil-dev libmicrohttpd-dev pkg-config
+      - run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev libasound2-dev libavformat-dev libavcodec-dev libavutil-dev pkg-config
       - run: sh -n packaging/install-service.sh
       - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
       - run: cmake --build build --parallel 4
       - run: SUTGE_REQUIRE_UPNP_WIRE=1 ctest --test-dir build --output-on-failure
-      - name: Verify the renderer panel on port 80
+      - name: Verify the renderer serves its UPnP description
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/v')
         run: |
-          sudo setcap cap_net_bind_service=ep build/sutge-play
           settings=$(mktemp)
           printf 'device=hw:CARD=TEST,DEV=0\n' > "$settings"
-          build/sutge-play --config "$settings" renderer > panel.log 2>&1 &
+          build/sutge-play --config "$settings" renderer > renderer.log 2>&1 &
           renderer_pid=$!
           trap 'kill "$renderer_pid" 2>/dev/null || true' EXIT
-          curl --noproxy '*' --fail --silent --show-error --retry 5 --retry-connrefused \
-            --retry-delay 1 --max-time 3 http://127.0.0.1/ -o panel.html || { cat panel.log; exit 1; }
-          grep -F 'Ajustes del motor' panel.html
+          for i in $(seq 1 20); do grep -q 'UPnP renderer:' renderer.log && break; sleep 0.5; done
+          endpoint=$(sed -n 's/.*UPnP renderer: .* (\(.*\))$/\1/p' renderer.log)
+          test -n "$endpoint" || { cat renderer.log; exit 1; }
+          curl --noproxy '*' --fail --silent --show-error --max-time 3 "http://$endpoint/description.xml" \
+            | grep -F 'urn:schemas-upnp-org:device:MediaRenderer:1'
       - name: Check release version
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/v')
         run: |

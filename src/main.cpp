@@ -1,6 +1,6 @@
 #include "audio.hpp"
 #include "settings.hpp"
-#include "web.hpp"
+#include "service.hpp"
 
 #include <csignal>
 #include <iomanip>
@@ -21,8 +21,7 @@ void usage() {
     std::cerr << "Usage: sutge-play [--config FILE] [--dsd native|dop|off] [hw:CARD=...,DEV=0] URL [NEXT_URL]\n"
                  "       sutge-play [--config FILE] mixer [hw:CARD=...,DEV=0] [--control NAME INDEX]"
                  " list|get|set PERCENT|mute|unmute\n"
-                 "       sutge-play [--config FILE] web [--bind IPv4] [--port PORT]\n"
-                 "       sutge-play [--config FILE] renderer [--interface IFACE] [--bind IPv4] [--port PORT]\n"
+                 "       sutge-play [--config FILE] renderer [--interface IFACE]\n"
                  "       sutge-play --version\n";
 }
 
@@ -86,7 +85,7 @@ int mixer_command(Args args, const Path& path) {
         return 2;
     }
 
-    if (device.empty()) throw std::runtime_error("Select a device in the web panel or pass an ALSA hw: device");
+    if (device.empty()) throw std::runtime_error("Set device= in the settings file or pass an ALSA hw: device");
     sutge::HardwareMixer mixer(device, element);
     if (action == "list") {
         const auto controls = mixer.elements();
@@ -134,7 +133,7 @@ int playback(Args args, const Path& path) {
         if (url.starts_with("http://") || url.starts_with("https://")) {
             options = sutge::load_settings(config_path(path)).audio;
             if (options.device.empty()) {
-                throw std::runtime_error("Select a device in the web panel or pass an ALSA hw: device");
+                throw std::runtime_error("Set device= in the settings file or pass an ALSA hw: device");
             }
         } else {
             usage();
@@ -209,8 +208,7 @@ int main(int argc, char** argv) {
     }
     try {
         const std::string_view command(args.front());
-        if (command == "web") return sutge::web::command(args.subspan(1), config_path(path));
-        if (command == "renderer") return sutge::web::command(args.subspan(1), config_path(path), true);
+        if (command == "renderer") return sutge::service::renderer(args.subspan(1), config_path(path));
         if (command == "mixer") return mixer_command(args.subspan(1), path);
         return playback(args, path);
     } catch (const std::exception& error) {

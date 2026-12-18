@@ -21,7 +21,7 @@ if ! id sutge-render >/dev/null 2>&1; then
     --shell /usr/sbin/nologin --gid audio sutge-render
 fi
 sudo install -Dm644 packaging/systemd/sutge-render.service /etc/systemd/system/sutge-render.service
-# The unit grants the port-80 capability itself; drop the older drop-in.
+# Drop the port-80 drop-in of releases that had a web panel.
 sudo rm -f /etc/systemd/system/sutge-render.service.d/http-port.conf
 sudo rmdir /etc/systemd/system/sutge-render.service.d 2>/dev/null || true
 sudo install -d -o sutge-render -g audio -m 750 /var/lib/sutge-render

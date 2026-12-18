@@ -27,8 +27,8 @@ repair the Remote control channel.
 The repository tests exercise SSDP discovery, SOAP and GENA on the wire,
 including starting PCM over UPnP and comparing the capture written by ALSA
 byte for byte. They also cover DFF advertisement by output mode, native DSD
-and DoP packing, verified HTTP ranges, time seek, broadcast discontinuities,
-the web panel and a virtual ALSA mixer. The 0.2.0 release runs these checks
+and DoP packing, verified HTTP ranges, time seek, broadcast discontinuities
+and a virtual ALSA mixer. The 0.2.0 release runs these checks
 on Linux x86-64 and ARM64. The user reported that the preview appeared to
 work in their installation. A full compatibility and long-run test with
 Audirvāna and a physical DAC remains open.

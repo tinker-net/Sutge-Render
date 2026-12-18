@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(SutgeRender VERSION 0.2.2 LANGUAGES C CXX)
+project(SutgeRender VERSION 0.3.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -12,7 +12,6 @@ include(FetchContent)
 include(GNUInstallDirs)
 pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl>=7.85)
 pkg_check_modules(AUDIO REQUIRED IMPORTED_TARGET alsa libavformat libavcodec libavutil)
-pkg_check_modules(WEB REQUIRED IMPORTED_TARGET libmicrohttpd>=0.9.71)
 
 # Pin a release with the GENA subscription cleanup fix. Keep its libraries
 # private to sutge-play so the installation does not replace system libupnp.
@@ -45,9 +44,9 @@ target_link_libraries(sutge_audio PRIVATE sutge_http PkgConfig::AUDIO Threads::T
 add_library(sutge_upnp STATIC src/upnp.cpp src/upnp_services.cpp)
 target_link_libraries(sutge_upnp PUBLIC sutge_audio PRIVATE UPNP::Static Threads::Threads)
 
-add_executable(sutge-play src/main.cpp src/web.cpp src/panel.cpp)
+add_executable(sutge-play src/main.cpp src/service.cpp)
 target_compile_definitions(sutge-play PRIVATE SUTGE_RENDER_VERSION="${PROJECT_VERSION}")
-target_link_libraries(sutge-play PRIVATE sutge_upnp PkgConfig::AUDIO PkgConfig::WEB Threads::Threads)
+target_link_libraries(sutge-play PRIVATE sutge_upnp PkgConfig::AUDIO Threads::Threads)
 install(TARGETS sutge-play RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 install(FILES "${pupnp_SOURCE_DIR}/COPYING" DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/sutge-render"
         RENAME pupnp-COPYING)
@@ -72,13 +71,8 @@ if(BUILD_TESTING)
     add_test(NAME hardware_mixer
              COMMAND mixer_test $<TARGET_FILE_DIR:asound_module_ctl_sutge_test> $<TARGET_FILE:sutge-play>)
     set_tests_properties(hardware_mixer PROPERTIES TIMEOUT 10)
-    add_executable(web_test tests/web.cpp)
-    target_link_libraries(web_test PRIVATE sutge_audio PkgConfig::CURL Threads::Threads)
-    add_test(NAME web_settings COMMAND web_test $<TARGET_FILE:sutge-play>
-             $<TARGET_FILE_DIR:asound_module_ctl_sutge_test>)
     add_test(NAME version COMMAND sutge-play --version)
     set_tests_properties(version PROPERTIES PASS_REGULAR_EXPRESSION "Sutge-Render ${PROJECT_VERSION}")
-    set_tests_properties(web_settings PROPERTIES TIMEOUT 15)
     add_executable(renderer_test tests/renderer.cpp)
     target_include_directories(renderer_test PRIVATE src)
     target_link_libraries(renderer_test PRIVATE sutge_upnp PkgConfig::CURL UPNP::Static Threads::Threads)

@@ -11,7 +11,8 @@ pensado para sustituir a `gmrender-audirvana` como renderer de Audirvāna.
 - Servicio `sutge-render` (unidad en `packaging/systemd/`, instalada con
   `packaging/install-service.sh`): binario `/usr/local/bin/sutge-play`, cuenta
   `sutge-render` (grupo `audio`), ajustes en `/var/lib/sutge-render/settings.conf`.
-  Panel web en el puerto 80, sin contraseña (solo red local de confianza).
+  Sin interfaz web (retirada en 0.3.0): los ajustes se cambian editando ese
+  archivo; se releen en cada Play, salvo el nombre (reiniciar el servicio).
 - `gmrender-audirvana` (repo `~/gmrender-audirvana`, servicio del mismo nombre)
   queda instalado como reserva. **Solo un renderer puede usar el DAC a la vez.**
 - Trabajo como `dietpi` (grupo `audio`); `sudo` sin contraseña. Registro:
@@ -21,7 +22,7 @@ pensado para sustituir a `gmrender-audirvana` como renderer de Audirvāna.
 
 - `main` es la rama de desarrollo. Las versiones usan además una rama
   `release/vX.Y.Z` y una etiqueta `vX.Y.Z`; en esas ramas la CI comprueba
-  también el panel en el puerto 80, la versión y ASan/UBSan.
+  también que el renderer sirve su descripción UPnP, la versión y ASan/UBSan.
 - Compilar y probar:
   ```sh
   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release

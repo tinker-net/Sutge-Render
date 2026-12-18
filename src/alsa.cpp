@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <iostream>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -104,6 +105,8 @@ void AlsaOutput::write(std::span<const unsigned char> input, std::stop_token sto
             if (ready != -EPIPE && ready != -ESTRPIPE && ready != -EINTR) check(ready, "Waiting for ALSA");
         } else if (written == -EPIPE) {
             ++xruns_;
+            // Surface every underrun in the service log; it is audible.
+            std::cerr << "ALSA underrun #" << xruns_ << " on " << device_ << '\n';
             played_ = submitted_;
             check(snd_pcm_prepare(pcm_), "Recovering ALSA underrun");
         } else if (written == -ESTRPIPE) {

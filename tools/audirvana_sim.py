@@ -5,17 +5,18 @@ previous one), delivery paced to real time with a short lead, an L16
 'audioTest.pcm' parked between tracks, PCM 352.8k/32 and DSD64/DSD512 DFF.
 
 Usage (renderer running, DAC idle; the audio is digital silence):
-  python3 -I tools/audirvana_sim.py http://PI:49152 http://PI/ THIS_HOST_IP [SECONDS]
+  python3 -I tools/audirvana_sim.py http://PI:49152 THIS_HOST_IP [SECONDS]
+Run it on the Pi itself: it reads /proc/asound and the service journal (sudo).
 Set SIM_VERBOSE=1 for a timeline, SIM_ONLY=1 for the PCM sequence only.
 Each sequence must play every track in order with the device's native
 format, without underruns or abandoned streams, and end in STOPPED."""
+import subprocess
 import os, re, socket, struct, sys, threading, time, urllib.request, xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 RENDERER = sys.argv[1]          # e.g. http://192.168.0.186:49152
-PANEL = sys.argv[2]             # e.g. http://192.168.0.186/
-HOST_IP = sys.argv[3]           # address the renderer can reach us on
-SECONDS = float(sys.argv[4]) if len(sys.argv) > 4 else 12
+HOST_IP = sys.argv[2]           # address the renderer can reach us on
+SECONDS = float(sys.argv[3]) if len(sys.argv) > 3 else 12
 LEAD = 1.0
 
 def wav(rate, bits, seconds):
@@ -85,7 +86,12 @@ class Handler(BaseHTTPRequestHandler):
             if ahead > 0: time.sleep(ahead)
         completed.append(self.path); log("GET done", self.path)
 
-server = ThreadingHTTPServer(("0.0.0.0", 0), Handler)
+class Server(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        # A renderer that drops a connection (seek, stop) is normal, not a failure.
+        if not isinstance(sys.exc_info()[1], ConnectionError): super().handle_error(request, client_address)
+
+server = Server(("0.0.0.0", 0), Handler)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 BASE = f"http://{HOST_IP}:{server.server_address[1]}"
 
@@ -126,10 +132,14 @@ def didl(path, mime, rate, bits):
             f'nrAudioChannels="2">{BASE}{path}</res></item></DIDL-Lite>')
     return item.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
-def underruns():
-    html = urllib.request.urlopen(PANEL, timeout=5).read().decode()
-    m = re.search(r"Underruns</dt><dd>(\d+)", html)
-    return int(m.group(1)) if m else None
+def underruns(since):
+    """Underruns the service logged since `since` (epoch seconds), via journalctl."""
+    try:
+        out = subprocess.run(["sudo", "-n", "journalctl", "-u", "sutge-render", "-o", "cat",
+                              "--since", f"@{int(since)}"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return out.stdout.count("ALSA underrun") if out.returncode == 0 else None
 
 def hw_params():
     try: return open("/proc/asound/Lite/pcm0p/sub0/hw_params").read().replace("\n", " ")
@@ -158,6 +168,7 @@ def play_sequence(label, tracks, *_):
     worst = 0
     stopped_at = None
     started = time.monotonic()
+    since = time.time() - 1
     while time.monotonic() < deadline:
         info = soap("AVTransport", "GetPositionInfo", InstanceID=0)
         state = soap("AVTransport", "GetTransportInfo", InstanceID=0)
@@ -166,7 +177,7 @@ def play_sequence(label, tracks, *_):
         hp = hw_params()
         m = re.search(r"format: (\S+).*rate: (\d+)", hp)
         if m: params.add(f"{m.group(1)}@{m.group(2)}")
-        u = underruns()
+        u = underruns(since)
         log("poll", state["CurrentTransportState"], uri, info["RelTime"], "xruns", u, re.sub(r".*state: (\S+).*", r"\1", open("/proc/asound/Lite/pcm0p/sub0/status").read().replace("\n"," ")) if os.path.exists("/proc/asound/Lite/pcm0p/sub0/status") else "?")
         if u is not None: worst = max(worst, u)
         if state["CurrentTransportState"] == "STOPPED" and seen:
