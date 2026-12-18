@@ -31,10 +31,11 @@ public:
             try {
                 audio::decode(source_, options.dsd != DsdOutput::disabled, stop, [&](Block block) {
                     std::unique_lock lock(mutex_);
-                    if (!changed_.wait(lock, stop, [&] { return queue_.size() < max_blocks; })) {
+                    if (!changed_.wait(lock, stop, [&] { return has_room(); })) {
                         throw Cancelled{};
                     }
                     if (stop.stop_requested()) throw Cancelled{};
+                    queued_us_ += block_us(block);
                     queue_.push_back(std::move(block));
                     changed_.notify_all();
                 }, options.http_retries, options.http_stall_seconds);
@@ -75,6 +76,7 @@ public:
         if (!queue_.empty()) {
             auto result = std::move(queue_.front());
             queue_.pop_front();
+            queued_us_ -= block_us(result);
             changed_.notify_all();
             return result;
         }
@@ -82,9 +84,24 @@ public:
         return std::nullopt;
     }
 
+    // Size the queue by time, not blocks: a 4096-frame block lasts 93 ms
+    // at 44.1 kHz but 1.5 ms at DSD512. The next track opens only after the
+    // current HTTP response ends (Audirvana serves one stream at a time), so
+    // this queue plus the ALSA buffer is the whole margin for opening it.
+    static constexpr std::int64_t target_us = 2'000'000;
+    static constexpr std::size_t min_blocks = 16;
+
 private:
-    static constexpr std::size_t max_blocks = 16;
+    static std::int64_t block_us(const Block& block) {
+        const auto frame = block.format.frame_bytes();
+        if (!frame || !block.format.rate) return 0;
+        const auto frames = static_cast<std::int64_t>(block.samples.size() / frame);
+        return frames * 1'000'000 / block.format.rate;
+    }
+    bool has_room() const { return queue_.size() < min_blocks || queued_us_ < target_us; }
+
     AudioSource source_;
+    std::int64_t queued_us_ = 0;
     std::mutex mutex_;
     std::condition_variable_any changed_;
     std::deque<Block> queue_;
